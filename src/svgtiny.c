@@ -1142,14 +1142,15 @@ static svgtiny_code finalise_parse_state(struct svgtiny_parse_state *state)
 }
 
 
-static svgtiny_code get_svg_element(dom_document *document, dom_element **svg)
+static svgtiny_code get_svg_element(dom_document *document, dom_element **svg_out)
 {
 	dom_exception exc;
+	dom_element *svg;
 	dom_string *svg_name;
 	lwc_string *svg_name_lwc;
 
 	/* find root <svg> element */
-	exc = dom_document_get_document_element(document, svg);
+	exc = dom_document_get_document_element(document, &svg);
 	if (exc != DOM_NO_ERR) {
 		return svgtiny_LIBDOM_ERROR;
 	}
@@ -1159,26 +1160,28 @@ static svgtiny_code get_svg_element(dom_document *document, dom_element **svg)
         }
 
 	/* ensure root element is <svg> */
-	exc = dom_node_get_node_name(*svg, &svg_name);
+	exc = dom_node_get_node_name(svg, &svg_name);
 	if (exc != DOM_NO_ERR) {
-		dom_node_unref(*svg);
+		dom_node_unref(svg);
 		return svgtiny_LIBDOM_ERROR;
 	}
 	if (lwc_intern_string("svg", 3 /* SLEN("svg") */,
 			      &svg_name_lwc) != lwc_error_ok) {
 		dom_string_unref(svg_name);
-		dom_node_unref(*svg);
+		dom_node_unref(svg);
 		return svgtiny_LIBDOM_ERROR;
 	}
 	if (!dom_string_caseless_lwc_isequal(svg_name, svg_name_lwc)) {
 		lwc_string_unref(svg_name_lwc);
 		dom_string_unref(svg_name);
-		dom_node_unref(*svg);
+		dom_node_unref(svg);
 		return svgtiny_NOT_SVG;
 	}
 
 	lwc_string_unref(svg_name_lwc);
 	dom_string_unref(svg_name);
+
+	*svg_out = svg;
 
 	return svgtiny_OK;
 }
