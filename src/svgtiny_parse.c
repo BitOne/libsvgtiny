@@ -1520,6 +1520,7 @@ svgtiny_parse_inline_style(dom_element *node,
 		declaration_start = cursor;
 		while (cursor < textend) {
 			if ((*cursor == ';') &&
+			    (cursor > declaration_start) &&
 			    (*(cursor - 1) != '\\')) {
 				break;
 			}
