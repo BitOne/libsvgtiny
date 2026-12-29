@@ -229,7 +229,7 @@ generate_path_hline(struct internal_path_state *state, int relative)
 			state->prev_x = state->cmd.p[cmdpc];
 		state->path.p[state->path.used++] =
 			state->cubic_y =
-			state->quad_x = state->prev_y;
+			state->quad_y = state->prev_y;
 	}
 	return svgtiny_OK;
 }
@@ -357,7 +357,7 @@ generate_path_scurveto(struct internal_path_state *state, int relative)
 		state->path.p[state->path.used++] =
 			state->cubic_x = state->cmd.p[cmdpc + 0];
 		state->path.p[state->path.used++] =
-			state->cubic_x = state->cmd.p[cmdpc + 1];
+			state->cubic_y = state->cmd.p[cmdpc + 1];
 		state->path.p[state->path.used++] =
 			state->quad_x =
 			state->prev_x = state->cmd.p[cmdpc + 2];
@@ -986,7 +986,7 @@ generate_path_ellipticalarc(struct internal_path_state *state, int relative)
 				state->path.p[state->path.used++] = bzpoints[bzpnt+2];
 				state->path.p[state->path.used++] = bzpoints[bzpnt+3];
 				state->path.p[state->path.used++] =
-					state->cubic_y =
+					state->cubic_x =
 					state->quad_x =
 					state->prev_x = bzpoints[bzpnt+4];
 				state->path.p[state->path.used++] =
@@ -1006,7 +1006,8 @@ generate_path_ellipticalarc(struct internal_path_state *state, int relative)
 static inline svgtiny_code
 parse_path_parameters(const char **cursor,
 		      const char *textend,
-		      struct internal_points *cmdp)
+		      struct internal_points *cmdp,
+		      bool arc)
 {
 	const char *numend;
 	svgtiny_code res;
@@ -1020,6 +1021,11 @@ parse_path_parameters(const char **cursor,
 		}
 
 		numend = textend;
+		if (arc && *cursor < textend && (cmdp->used % 7 == 3 ||
+				cmdp->used % 7 == 4)) {
+			/* flags are one digit, with or without a space */
+			numend = *cursor + 1;
+		}
 		res = svgtiny_parse_number(*cursor,
 					   &numend,
 					   cmdp->p + cmdp->used);
@@ -1107,20 +1113,14 @@ svgtiny_parse_path_data(const char *text,
 		return svgtiny_OK;
 	}
 
-	/* none */
-	res = svgtiny_parse_none(cursor, textend);
-	if (res == svgtiny_OK) {
-		*pointc = 0;
-		return res;
-	}
-
 	while (cursor < textend) {
 		res = parse_path_command(&cursor, textend, &pathcmd, &relative);
 		if (res != svgtiny_OK) {
 			goto parse_path_data_error;
 		}
 
-		res = parse_path_parameters(&cursor, textend, &pathstate.cmd);
+		res = parse_path_parameters(&cursor, textend, &pathstate.cmd,
+				pathcmd == 'A');
 		if (res != svgtiny_OK) {
 			goto parse_path_data_error;
 		}
@@ -1172,6 +1172,15 @@ svgtiny_parse_path_data(const char *text,
 	return svgtiny_OK;
 
 parse_path_data_error:
+	/* what comes before a mistake is drawn */
+	if (res == svgtiny_SVG_ERROR && pathstate.path.used > 0) {
+		*pointv = pathstate.path.p;
+		*pointc = pathstate.path.used;
+		if (pathstate.cmd.alloc > 0) {
+			free(pathstate.cmd.p);
+		}
+		return svgtiny_OK;
+	}
 	/* free any local state */
 	if (pathstate.path.alloc > 0) {
 		free(pathstate.path.p);

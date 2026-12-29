@@ -7,1366 +7,1742 @@
  * Copyright 2024 Vincent Sanders <vince@netsurf-browser.org>
  */
 
+/**
+ * \file
+ * Shapes, groups and places of an SVG drawing.
+ */
+
 #include <assert.h>
 #include <math.h>
-#include <setjmp.h>
-#include <stdbool.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#include <dom/dom.h>
 #include <dom/bindings/xml/xmlparser.h>
 
-#include "svgtiny.h"
 #include "svgtiny_internal.h"
 
+/** Distance of the control points of a quarter of a circle */
+#define KAPPA 0.5522847498f
+/** Length of the path of a rectangle */
+#define RECT_LENGTH 13
+/** Most characters in one text */
+#define TEXT_MAX 4000
 
-/* circles are approximated with four bezier curves
+static const float same[6] = { 1, 0, 0, 1, 0, 0 };
+
+/** Text that is put together from the parts of an element */
+struct run {
+	bool started;		/**< Something was drawn already */
+	bool space;		/**< A space comes before the next letter */
+};
+
+static void draw_element(dom_element *element,
+		const struct svgtiny_state *outer, dom_element *user);
+
+/* library internal interface */
+void svgtiny_multiply(const float a[6], const float b[6], float out[6])
+{
+	out[0] = a[0] * b[0] + a[2] * b[1];
+	out[1] = a[1] * b[0] + a[3] * b[1];
+	out[2] = a[0] * b[2] + a[2] * b[3];
+	out[3] = a[1] * b[2] + a[3] * b[3];
+	out[4] = a[0] * b[4] + a[2] * b[5] + a[4];
+	out[5] = a[1] * b[4] + a[3] * b[5] + a[5];
+}
+
+/* library internal interface */
+void svgtiny_apply(const float m[6], float *x, float *y)
+{
+	float old = *x;
+
+	*x = m[0] * old + m[2] * *y + m[4];
+	*y = m[1] * old + m[3] * *y + m[5];
+}
+
+/** Move a matrix to a place in its own space. */
+static void translate(float m[6], float x, float y)
+{
+	svgtiny_apply(m, &x, &y);
+	m[4] = x;
+	m[5] = y;
+}
+
+/** Tell if a matrix can be used for drawing. */
+static bool is_usable(const float m[6])
+{
+	float d = m[0] * m[3] - m[1] * m[2];
+
+	return isfinite(m[4] + m[5]) && isfinite(d) && fabsf(d) > 1e-20f;
+}
+
+/** Get how much a matrix enlarges. */
+static float scale_of(const float m[6])
+{
+	return sqrtf(fabsf(m[0] * m[3] - m[1] * m[2]));
+}
+
+/**
+ * Get a list with room for one more element.
  *
- * The optimal distance to the control points is the constant (4/3)*tan(pi/(2n))
- * (where n is 4)
+ * \param list   the list, or NULL
+ * \param count  number of elements in it
+ * \param size   size of an element
+ * \return the list, or NULL without memory: the old one is still there then
  */
-#define KAPPA 0.5522847498
-
-/* debug flag which enables printing of libdom parse messages to stderr */
-#undef PRINT_XML_PARSE_MSG
-
-#if (defined(_GNU_SOURCE) && !defined(__APPLE__) || defined(__amigaos4__) || defined(__HAIKU__) || (defined(_POSIX_C_SOURCE) && ((_POSIX_C_SOURCE - 0) >= 200809L)))
-#define HAVE_STRNDUP
-#else
-#undef HAVE_STRNDUP
-char *svgtiny_strndup(const char *s, size_t n);
-#define strndup svgtiny_strndup
-#endif
-
-static svgtiny_code parse_element(dom_element *element, struct svgtiny_parse_state *state);
-
-#ifndef HAVE_STRNDUP
-char *svgtiny_strndup(const char *s, size_t n)
+void *svgtiny_grow(void *list, unsigned int count, size_t size)
 {
-	size_t len;
-	char *s2;
-
-	for (len = 0; len != n && s[len]; len++)
-		continue;
-
-	s2 = malloc(len + 1);
-	if (s2 == NULL)
-		return NULL;
-
-	memcpy(s2, s, len);
-	s2[len] = '\0';
-
-	return s2;
-}
-#endif
-
-
-/**
- * Parse x, y, width, and height attributes, if present.
- */
-static void
-svgtiny_parse_position_attributes(dom_element *node,
-				  struct svgtiny_parse_state state,
-				  float *x, float *y,
-				  float *width, float *height)
-{
-	struct svgtiny_parse_internal_operation styles[] = {
-		{
-			/* x */
-			state.interned_x,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			x
-		},{
-			/* y */
-			state.interned_y,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			y
-		},{
-			/* width */
-			state.interned_width,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			width
-		},{
-			/* height */
-			state.interned_height,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			height
-		},{
-			NULL, SVGTIOP_NONE, NULL, NULL
-		},
-	};
-
-	*x = 0;
-	*y = 0;
-	*width = state.viewport_width;
-	*height = state.viewport_height;
-
-	svgtiny_parse_attributes(node, &state, styles);
+	if (count == 0)
+		return realloc(list, 4 * size);
+	if (count < 4 || (count & (count - 1)) != 0)
+		return list;
+	return realloc(list, 2 * count * size);
 }
 
-
-/**
- * Call this to ref the strings in a gradient state.
- */
-static void svgtiny_grad_string_ref(struct svgtiny_parse_state_gradient *grad)
+/** Apply a matrix to a path. */
+static void transform_path(float *p, unsigned int n, const float m[6])
 {
-	if (grad->gradient_x1 != NULL) {
-		dom_string_ref(grad->gradient_x1);
-	}
-	if (grad->gradient_y1 != NULL) {
-		dom_string_ref(grad->gradient_y1);
-	}
-	if (grad->gradient_x2 != NULL) {
-		dom_string_ref(grad->gradient_x2);
-	}
-	if (grad->gradient_y2 != NULL) {
-		dom_string_ref(grad->gradient_y2);
+	unsigned int i, k;
+
+	for (i = 0; i < n; ) {
+		int op = p[i++];
+
+		k = op == svgtiny_PATH_BEZIER ? 3 :
+				op == svgtiny_PATH_CLOSE ? 0 : 1;
+		for (; k > 0 && i + 1 < n; k--, i += 2)
+			svgtiny_apply(m, &p[i], &p[i + 1]);
 	}
 }
 
-
-/**
- * Call this to clean up the strings in a gradient state.
- */
-static void svgtiny_grad_string_cleanup(
-	struct svgtiny_parse_state_gradient *grad)
+/** Add a point to a box. */
+static void add_point(float box[4], float x, float y)
 {
-	if (grad->gradient_x1 != NULL) {
-		dom_string_unref(grad->gradient_x1);
-		grad->gradient_x1 = NULL;
-	}
-	if (grad->gradient_y1 != NULL) {
-		dom_string_unref(grad->gradient_y1);
-		grad->gradient_y1 = NULL;
-	}
-	if (grad->gradient_x2 != NULL) {
-		dom_string_unref(grad->gradient_x2);
-		grad->gradient_x2 = NULL;
-	}
-	if (grad->gradient_y2 != NULL) {
-		dom_string_unref(grad->gradient_y2);
-		grad->gradient_y2 = NULL;
-	}
+	box[0] = fminf(box[0], x);
+	box[1] = fminf(box[1], y);
+	box[2] = fmaxf(box[2], x);
+	box[3] = fmaxf(box[3], y);
 }
 
-
-/**
- * Set the local externally-stored parts of a parse state.
- * Call this in functions that made a new state on the stack.
- * Doesn't make own copy of global state, such as the interned string list.
- */
-static void svgtiny_setup_state_local(struct svgtiny_parse_state *state)
+/** Add the points where a curve turns to a box. */
+static void add_curve(float box[4], const float v[8])
 {
-	svgtiny_grad_string_ref(&(state->fill_grad));
-	svgtiny_grad_string_ref(&(state->stroke_grad));
-}
+	int axis, k;
 
+	for (axis = 0; axis < 2; axis++) {
+		float a = v[axis], b = v[axis + 2], c = v[axis + 4];
+		float d = v[axis + 6], t[2];
+		float q = d - a + 3 * (b - c), h = 2 * (a - 2 * b + c);
+		float l = b - a, root = h * h - 4 * q * l;
 
-/**
- * Cleanup the local externally-stored parts of a parse state.
- * Call this in functions that made a new state on the stack.
- * Doesn't cleanup global state, such as the interned string list.
- */
-static void svgtiny_cleanup_state_local(struct svgtiny_parse_state *state)
-{
-	svgtiny_grad_string_cleanup(&(state->fill_grad));
-	svgtiny_grad_string_cleanup(&(state->stroke_grad));
-}
-
-
-static void ignore_msg(uint32_t severity, void *ctx, const char *msg, ...)
-{
-#ifdef PRINT_XML_PARSE_MSG
-#include <stdarg.h>
-        va_list l;
-
-        UNUSED(ctx);
-
-        va_start(l, msg);
-
-        fprintf(stderr, "%"PRIu32": ", severity);
-        vfprintf(stderr, msg, l);
-        fprintf(stderr, "\n");
-
-	va_end(l);
-#else
-	UNUSED(severity);
-	UNUSED(ctx);
-	UNUSED(msg);
-#endif
-}
-
-
-/**
- * Parse paint attributes, if present.
- */
-static void
-svgtiny_parse_paint_attributes(dom_element *node,
-			       struct svgtiny_parse_state *state)
-{
-	struct svgtiny_parse_internal_operation ops[] = {
-		{
-			/* fill color */
-			state->interned_fill,
-			SVGTIOP_PAINT,
-			&state->fill_grad,
-			&state->fill
-		}, {
-			/* stroke color */
-			state->interned_stroke,
-			SVGTIOP_PAINT,
-			&state->stroke_grad,
-			&state->stroke
-		}, {
-			/* stroke width */
-			state->interned_stroke_width,
-			SVGTIOP_INTLENGTH,
-			&state->viewport_width,
-			&state->stroke_width
-		},{
-			NULL, SVGTIOP_NONE, NULL, NULL
-		},
-	};
-
-	svgtiny_parse_attributes(node, state, ops);
-	svgtiny_parse_inline_style(node, state, ops);
-}
-
-
-/**
- * Parse font attributes, if present.
- */
-static void
-svgtiny_parse_font_attributes(dom_element *node,
-			      struct svgtiny_parse_state *state)
-{
-	/* TODO: Implement this, it never used to be */
-	UNUSED(node);
-	UNUSED(state);
-#ifdef WRITTEN_THIS_PROPERLY
-	const xmlAttr *attr;
-
-	UNUSED(state);
-
-	for (attr = node->properties; attr; attr = attr->next) {
-		if (strcmp((const char *) attr->name, "font-size") == 0) {
-			/*if (css_parse_length(
-			  (const char *) attr->children->content,
-			  &state->style.font_size.value.length,
-			  true, true)) {
-			  state->style.font_size.size =
-			  CSS_FONT_SIZE_LENGTH;
-			  }*/
+		if (root < 0)
+			continue;
+		root = sqrtf(root);
+		if (fabsf(q) < 1e-6f * (fabsf(h) + fabsf(l))) {
+			t[0] = t[1] = h != 0 ? -l / h : -1;
+		} else {
+			t[0] = (-h + root) / (2 * q);
+			t[1] = (-h - root) / (2 * q);
 		}
-        }
-#endif
+		for (k = 0; k < 2; k++) {
+			float s = t[k], r = 1 - s, value;
+
+			if (!(s > 0 && s < 1))
+				continue;
+			value = r * r * r * a + 3 * r * r * s * b +
+					3 * r * s * s * c + s * s * s * d;
+			box[axis] = fminf(box[axis], value);
+			box[axis + 2] = fmaxf(box[axis + 2], value);
+		}
+	}
 }
 
-
 /**
- * Parse transform attributes, if present.
+ * Find the box around a path.
  *
- * http://www.w3.org/TR/SVG11/coords#TransformAttribute
+ * \param p    the path
+ * \param n    its length
+ * \param m    matrix that is applied first
+ * \param box  updated with left, top, right and bottom. Left is more than
+ *             right if there are no points
  */
-static void
-svgtiny_parse_transform_attributes(dom_element *node,
-				   struct svgtiny_parse_state *state)
+void svgtiny_path_box(const float *p, unsigned int n, const float m[6],
+		float box[4])
 {
-	dom_string *attr;
-	dom_exception exc;
+	float v[8] = { 0 };
+	unsigned int i, k, points;
 
-	exc = dom_element_get_attribute(node, state->interned_transform, &attr);
-	if (exc == DOM_NO_ERR && attr != NULL) {
-		svgtiny_parse_transform(dom_string_data(attr),
-					dom_string_byte_length(attr),
-					&state->ctm);
+	box[0] = box[1] = INFINITY;
+	box[2] = box[3] = -INFINITY;
+	for (i = 0; i < n; ) {
+		int op = p[i++];
 
-		dom_string_unref(attr);
+		points = op == svgtiny_PATH_BEZIER ? 3 :
+				op == svgtiny_PATH_CLOSE ? 0 : 1;
+		if (points == 0 || i + 2 * points > n)
+			continue;
+		for (k = 0; k < points; k++, i += 2) {
+			v[2 * k + 2] = p[i];
+			v[2 * k + 3] = p[i + 1];
+			svgtiny_apply(m, &v[2 * k + 2], &v[2 * k + 3]);
+		}
+		add_point(box, v[2 * points], v[2 * points + 1]);
+		if (points == 3)
+			add_curve(box, v);
+		v[0] = v[2 * points];
+		v[1] = v[2 * points + 1];
 	}
 }
 
-
-/**
- * Add a path to the svgtiny_diagram.
- */
-static svgtiny_code
-svgtiny_add_path(float *p, unsigned int n, struct svgtiny_parse_state *state)
+/** Get the values that a document starts with. */
+void svgtiny_start_state(struct svgtiny_state *state,
+		struct svgtiny_parse *parse)
 {
-	struct svgtiny_shape *shape;
-	svgtiny_code res = svgtiny_OK;
-
-	if (state->fill == svgtiny_LINEAR_GRADIENT) {
-		/* adds a shape to fill the path with a linear gradient */
-		res = svgtiny_gradient_add_fill_path(p, n, state);
-	}
-	if (res != svgtiny_OK) {
-		free(p);
-		return res;
-	}
-
-	if (state->stroke == svgtiny_LINEAR_GRADIENT) {
-		/* adds a shape to stroke the path with a linear gradient */
-		res = svgtiny_gradient_add_stroke_path(p, n, state);
-	}
-	if (res != svgtiny_OK) {
-		free(p);
-		return res;
-	}
-
-	/* if stroke and fill are transparent do not add a shape */
-	if ((state->fill == svgtiny_TRANSPARENT) &&
-	    (state->stroke == svgtiny_TRANSPARENT)) {
-		free(p);
-		return res;
-	}
-
-	svgtiny_transform_path(p, n, state);
-
-	shape = svgtiny_add_shape(state);
-	if (shape == NULL) {
-		free(p);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-	shape->path = p;
-	shape->path_length = n;
-	state->diagram->shape_count++;
-
-
-	return svgtiny_OK;
-}
-
-
-/**
- * return svgtiny_OK if source is an ancestor of target else svgtiny_LIBDOM_ERROR
- */
-static svgtiny_code is_ancestor_node(dom_node *source, dom_node *target)
-{
-	dom_node *parent;
-	dom_exception exc;
-
-	parent = dom_node_ref(target);
-	while (parent != NULL) {
-		dom_node *next = NULL;
-		if (parent == source) {
-			dom_node_unref(parent);
-			return svgtiny_OK;
-		}
-		exc = dom_node_get_parent_node(parent, &next);
-		dom_node_unref(parent);
-		if (exc != DOM_NO_ERR) {
-			break;
-		}
-
-		parent = next;
-	}
-	return svgtiny_LIBDOM_ERROR;
-}
-
-
-/**
- * Parse a <path> element node.
- *
- * https://svgwg.org/svg2-draft/paths.html#PathElement
- */
-static svgtiny_code
-svgtiny_parse_path(dom_element *path, struct svgtiny_parse_state state)
-{
-	svgtiny_code res;
-	dom_string *path_d_str;
-	dom_exception exc;
-	float *p; /* path elemets */
-	unsigned int i;
-
-	svgtiny_setup_state_local(&state);
-
-	svgtiny_parse_paint_attributes(path, &state);
-	svgtiny_parse_transform_attributes(path, &state);
-
-	/* read d attribute */
-	exc = dom_element_get_attribute(path, state.interned_d, &path_d_str);
-	if (exc != DOM_NO_ERR) {
-		state.diagram->error_line = -1; /* path->line; */
-		state.diagram->error_message = "path: error retrieving d attribute";
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_SVG_ERROR;
-	}
-
-	if (path_d_str == NULL) {
-		state.diagram->error_line = -1; /* path->line; */
-		state.diagram->error_message = "path: missing d attribute";
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_SVG_ERROR;
-	}
-
-	res = svgtiny_parse_path_data(dom_string_data(path_d_str),
-				      dom_string_byte_length(path_d_str),
-				      &p,
-		                      &i);
-	dom_string_unref(path_d_str);
-	if (res != svgtiny_OK) {
-		svgtiny_cleanup_state_local(&state);
-		return res;
-	}
-
-	if (i <= 4) {
-		/* insufficient segments in path treated as none */
-		if (i > 0) {
-			free(p);
-		}
-		res = svgtiny_OK;
-	} else {
-		res = svgtiny_add_path(p, i, &state);
-	}
-
-	svgtiny_cleanup_state_local(&state);
-
-	return res;
-}
-
-
-/**
- * Parse a <rect> element node.
- *
- * http://www.w3.org/TR/SVG11/shapes#RectElement
- */
-static svgtiny_code
-svgtiny_parse_rect(dom_element *rect, struct svgtiny_parse_state state)
-{
-	svgtiny_code err;
-	float x, y, width, height;
-	float *p;
-
-	svgtiny_setup_state_local(&state);
-
-	svgtiny_parse_position_attributes(rect, state,
-					  &x, &y, &width, &height);
-	svgtiny_parse_paint_attributes(rect, &state);
-	svgtiny_parse_transform_attributes(rect, &state);
-
-	p = malloc(13 * sizeof p[0]);
-	if (!p) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-
-	p[0] = svgtiny_PATH_MOVE;
-	p[1] = x;
-	p[2] = y;
-	p[3] = svgtiny_PATH_LINE;
-	p[4] = x + width;
-	p[5] = y;
-	p[6] = svgtiny_PATH_LINE;
-	p[7] = x + width;
-	p[8] = y + height;
-	p[9] = svgtiny_PATH_LINE;
-	p[10] = x;
-	p[11] = y + height;
-	p[12] = svgtiny_PATH_CLOSE;
-
-	err = svgtiny_add_path(p, 13, &state);
-
-	svgtiny_cleanup_state_local(&state);
-
-	return err;
-}
-
-
-/**
- * Parse a <circle> element node.
- */
-static svgtiny_code
-svgtiny_parse_circle(dom_element *circle, struct svgtiny_parse_state state)
-{
-	svgtiny_code err;
-	float x = 0, y = 0, r = -1;
-	float *p;
-	struct svgtiny_parse_internal_operation ops[] = {
-		{
-			state.interned_cx,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&x
-		}, {
-			state.interned_cy,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			&y
-		}, {
-			state.interned_r,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&r
-		}, {
-			NULL, SVGTIOP_NONE, NULL, NULL
-		},
-	};
-
-	svgtiny_setup_state_local(&state);
-
-	err = svgtiny_parse_attributes(circle, &state, ops);
-	if (err != svgtiny_OK) {
-		svgtiny_cleanup_state_local(&state);
-		return err;
-	}
-
-	svgtiny_parse_paint_attributes(circle, &state);
-	svgtiny_parse_transform_attributes(circle, &state);
-
-	if (r < 0) {
-		state.diagram->error_line = -1; /* circle->line; */
-		state.diagram->error_message = "circle: r missing or negative";
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_SVG_ERROR;
-	}
-	if (r == 0) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OK;
-	}
-
-	p = malloc(32 * sizeof p[0]);
-	if (!p) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-
-	p[0] = svgtiny_PATH_MOVE;
-	p[1] = x + r;
-	p[2] = y;
-	p[3] = svgtiny_PATH_BEZIER;
-	p[4] = x + r;
-	p[5] = y + r * KAPPA;
-	p[6] = x + r * KAPPA;
-	p[7] = y + r;
-	p[8] = x;
-	p[9] = y + r;
-	p[10] = svgtiny_PATH_BEZIER;
-	p[11] = x - r * KAPPA;
-	p[12] = y + r;
-	p[13] = x - r;
-	p[14] = y + r * KAPPA;
-	p[15] = x - r;
-	p[16] = y;
-	p[17] = svgtiny_PATH_BEZIER;
-	p[18] = x - r;
-	p[19] = y - r * KAPPA;
-	p[20] = x - r * KAPPA;
-	p[21] = y - r;
-	p[22] = x;
-	p[23] = y - r;
-	p[24] = svgtiny_PATH_BEZIER;
-	p[25] = x + r * KAPPA;
-	p[26] = y - r;
-	p[27] = x + r;
-	p[28] = y - r * KAPPA;
-	p[29] = x + r;
-	p[30] = y;
-	p[31] = svgtiny_PATH_CLOSE;
-
-	err = svgtiny_add_path(p, 32, &state);
-
-	svgtiny_cleanup_state_local(&state);
-
-	return err;
-}
-
-
-/**
- * Parse an <ellipse> element node.
- */
-static svgtiny_code
-svgtiny_parse_ellipse(dom_element *ellipse, struct svgtiny_parse_state state)
-{
-	svgtiny_code err;
-	float x = 0, y = 0, rx = -1, ry = -1;
-	float *p;
-	struct svgtiny_parse_internal_operation ops[] = {
-		{
-			state.interned_cx,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&x
-		}, {
-			state.interned_cy,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			&y
-		}, {
-			state.interned_rx,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&rx
-		}, {
-			state.interned_ry,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			&ry
-		}, {
-			NULL, SVGTIOP_NONE, NULL, NULL
-		},
-	};
-
-	svgtiny_setup_state_local(&state);
-
-	err = svgtiny_parse_attributes(ellipse, &state, ops);
-	if (err != svgtiny_OK) {
-		svgtiny_cleanup_state_local(&state);
-		return err;
-	}
-
-	svgtiny_parse_paint_attributes(ellipse, &state);
-	svgtiny_parse_transform_attributes(ellipse, &state);
-
-	if (rx < 0 || ry < 0) {
-		state.diagram->error_line = -1; /* ellipse->line; */
-		state.diagram->error_message = "ellipse: rx or ry missing "
-			"or negative";
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_SVG_ERROR;
-	}
-	if (rx == 0 || ry == 0) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OK;
-	}
-
-	p = malloc(32 * sizeof p[0]);
-	if (!p) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-
-	p[0] = svgtiny_PATH_MOVE;
-	p[1] = x + rx;
-	p[2] = y;
-	p[3] = svgtiny_PATH_BEZIER;
-	p[4] = x + rx;
-	p[5] = y + ry * KAPPA;
-	p[6] = x + rx * KAPPA;
-	p[7] = y + ry;
-	p[8] = x;
-	p[9] = y + ry;
-	p[10] = svgtiny_PATH_BEZIER;
-	p[11] = x - rx * KAPPA;
-	p[12] = y + ry;
-	p[13] = x - rx;
-	p[14] = y + ry * KAPPA;
-	p[15] = x - rx;
-	p[16] = y;
-	p[17] = svgtiny_PATH_BEZIER;
-	p[18] = x - rx;
-	p[19] = y - ry * KAPPA;
-	p[20] = x - rx * KAPPA;
-	p[21] = y - ry;
-	p[22] = x;
-	p[23] = y - ry;
-	p[24] = svgtiny_PATH_BEZIER;
-	p[25] = x + rx * KAPPA;
-	p[26] = y - ry;
-	p[27] = x + rx;
-	p[28] = y - ry * KAPPA;
-	p[29] = x + rx;
-	p[30] = y;
-	p[31] = svgtiny_PATH_CLOSE;
-
-	err = svgtiny_add_path(p, 32, &state);
-
-	svgtiny_cleanup_state_local(&state);
-
-	return err;
-}
-
-
-/**
- * Parse a <line> element node.
- */
-static svgtiny_code
-svgtiny_parse_line(dom_element *line, struct svgtiny_parse_state state)
-{
-	svgtiny_code err;
-	float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
-	float *p;
-	struct svgtiny_parse_internal_operation ops[] = {
-		{
-			state.interned_x1,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&x1
-		}, {
-			state.interned_y1,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			&y1
-		}, {
-			state.interned_x2,
-			SVGTIOP_LENGTH,
-			&state.viewport_width,
-			&x2
-		}, {
-			state.interned_y2,
-			SVGTIOP_LENGTH,
-			&state.viewport_height,
-			&y2
-		}, {
-			NULL, SVGTIOP_NONE, NULL, NULL
-		},
-	};
-
-	svgtiny_setup_state_local(&state);
-
-	err = svgtiny_parse_attributes(line, &state, ops);
-	if (err != svgtiny_OK) {
-		svgtiny_cleanup_state_local(&state);
-		return err;
-	}
-
-	svgtiny_parse_paint_attributes(line, &state);
-	svgtiny_parse_transform_attributes(line, &state);
-
-	p = malloc(7 * sizeof p[0]);
-	if (!p) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-
-	p[0] = svgtiny_PATH_MOVE;
-	p[1] = x1;
-	p[2] = y1;
-	p[3] = svgtiny_PATH_LINE;
-	p[4] = x2;
-	p[5] = y2;
-	p[6] = svgtiny_PATH_CLOSE;
-
-	err = svgtiny_add_path(p, 7, &state);
-
-	svgtiny_cleanup_state_local(&state);
-
-	return err;
-}
-
-
-/**
- * Parse a <polyline> or <polygon> element node.
- *
- * http://www.w3.org/TR/SVG11/shapes#PolylineElement
- * http://www.w3.org/TR/SVG11/shapes#PolygonElement
- */
-static svgtiny_code
-svgtiny_parse_poly(dom_element *poly,
-		   struct svgtiny_parse_state state,
-		   bool polygon)
-{
-	svgtiny_code err;
-	dom_string *points_str;
-	dom_exception exc;
-	float *pointv;
-	unsigned int pointc;
-
-	svgtiny_setup_state_local(&state);
-
-	svgtiny_parse_paint_attributes(poly, &state);
-	svgtiny_parse_transform_attributes(poly, &state);
-
-	exc = dom_element_get_attribute(poly, state.interned_points,
-					&points_str);
-	if (exc != DOM_NO_ERR) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_LIBDOM_ERROR;
-	}
-
-	if (points_str == NULL) {
-		state.diagram->error_line = -1; /* poly->line; */
-		state.diagram->error_message =
-			"polyline/polygon: missing points attribute";
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_SVG_ERROR;
-	}
-
-	/* allocate space for path: it will never have more elements than bytes
-	 * in the string.
-	 */
-	pointc = dom_string_byte_length(points_str);
-	pointv = malloc(sizeof pointv[0] * pointc);
-	if (pointv == NULL) {
-		dom_string_unref(points_str);
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_OUT_OF_MEMORY;
-	}
-
-	err = svgtiny_parse_poly_points(dom_string_data(points_str),
-					dom_string_byte_length(points_str),
-					pointv,
-					&pointc);
-	dom_string_unref(points_str);
-	if (err != svgtiny_OK) {
-		free(pointv);
-		state.diagram->error_line = -1; /* poly->line; */
-		state.diagram->error_message =
-			"polyline/polygon: failed to parse points";
-	} else {
-		if (pointc > 0) {
-			pointv[0] = svgtiny_PATH_MOVE;
-		}
-		if (polygon) {
-			pointv[pointc++] = svgtiny_PATH_CLOSE;
-		}
-
-		err = svgtiny_add_path(pointv, pointc, &state);
-	}
-	svgtiny_cleanup_state_local(&state);
-
-	return err;
-}
-
-
-/**
- * Parse a <text> or <tspan> element node.
- */
-static svgtiny_code
-svgtiny_parse_text(dom_element *text, struct svgtiny_parse_state state)
-{
-	float x, y, width, height;
-	float px, py;
-	dom_node *child;
-	dom_exception exc;
-
-	svgtiny_setup_state_local(&state);
-
-	svgtiny_parse_position_attributes(text, state,
-					  &x, &y, &width, &height);
-	svgtiny_parse_font_attributes(text, &state);
-	svgtiny_parse_transform_attributes(text, &state);
-
-	px = state.ctm.a * x + state.ctm.c * y + state.ctm.e;
-	py = state.ctm.b * x + state.ctm.d * y + state.ctm.f;
-/*	state.ctm.e = px - state.origin_x; */
-/*	state.ctm.f = py - state.origin_y; */
-
-	/*struct css_style style = state.style;
-	  style.font_size.value.length.value *= state.ctm.a;*/
-
-        exc = dom_node_get_first_child(text, &child);
-	if (exc != DOM_NO_ERR) {
-		return svgtiny_LIBDOM_ERROR;
-		svgtiny_cleanup_state_local(&state);
-	}
-	while (child != NULL) {
-		dom_node *next;
-		dom_node_type nodetype;
-		svgtiny_code code = svgtiny_OK;
-
-		exc = dom_node_get_node_type(child, &nodetype);
-		if (exc != DOM_NO_ERR) {
-			dom_node_unref(child);
-			svgtiny_cleanup_state_local(&state);
-			return svgtiny_LIBDOM_ERROR;
-		}
-		if (nodetype == DOM_ELEMENT_NODE) {
-			dom_string *nodename;
-			exc = dom_node_get_node_name(child, &nodename);
-			if (exc != DOM_NO_ERR) {
-				dom_node_unref(child);
-				svgtiny_cleanup_state_local(&state);
-				return svgtiny_LIBDOM_ERROR;
-			}
-			if (dom_string_caseless_isequal(nodename,
-							state.interned_tspan))
-				code = svgtiny_parse_text((dom_element *)child,
-							  state);
-			dom_string_unref(nodename);
-		} else if (nodetype == DOM_TEXT_NODE) {
-			struct svgtiny_shape *shape = svgtiny_add_shape(&state);
-			dom_string *content;
-			if (shape == NULL) {
-				dom_node_unref(child);
-				svgtiny_cleanup_state_local(&state);
-				return svgtiny_OUT_OF_MEMORY;
-			}
-			exc = dom_text_get_whole_text(child, &content);
-			if (exc != DOM_NO_ERR) {
-				dom_node_unref(child);
-				svgtiny_cleanup_state_local(&state);
-				return svgtiny_LIBDOM_ERROR;
-			}
-			if (content != NULL) {
-				shape->text = strndup(dom_string_data(content),
-						      dom_string_byte_length(content));
-				dom_string_unref(content);
-			} else {
-				shape->text = strdup("");
-			}
-			shape->text_x = px;
-			shape->text_y = py;
-			state.diagram->shape_count++;
-		}
-
-		if (code != svgtiny_OK) {
-			dom_node_unref(child);
-			svgtiny_cleanup_state_local(&state);
-			return code;
-		}
-		exc = dom_node_get_next_sibling(child, &next);
-		dom_node_unref(child);
-		if (exc != DOM_NO_ERR) {
-			svgtiny_cleanup_state_local(&state);
-			return svgtiny_LIBDOM_ERROR;
-		}
-		child = next;
-	}
-
-	svgtiny_cleanup_state_local(&state);
-
-	return svgtiny_OK;
-}
-
-
-/**
- * Parse a <use> element node.
- *
- * https://www.w3.org/TR/SVG2/struct.html#UseElement
- */
-static svgtiny_code
-svgtiny_parse_use(dom_element *use, struct svgtiny_parse_state state)
-{
-	svgtiny_code res;
-	dom_element *ref; /* referenced element */
-
-	svgtiny_setup_state_local(&state);
-
-	res = svgtiny_parse_element_from_href(use, &state, &ref);
-	if (res != svgtiny_OK) {
-		svgtiny_cleanup_state_local(&state);
-		return res;
-	}
-
-	if (ref != NULL) {
-		/* found the reference */
-
-		/**
-		 * If the referenced element is a ancestor of the ‘use’ element,
-		 * then this is an invalid circular reference and the ‘use’
-		 * element is in error.
-		 */
-		res = is_ancestor_node((dom_node *)ref, (dom_node *)use);
-		if (res != svgtiny_OK) {
-			res = parse_element(ref, &state);
-		}
-		dom_node_unref(ref);
-	}
-
-	svgtiny_cleanup_state_local(&state);
-
-	return svgtiny_OK;
-}
-
-
-/**
- * Parse a <svg> or <g> element node.
- */
-static svgtiny_code
-svgtiny_parse_svg(dom_element *svg, struct svgtiny_parse_state state)
-{
-	float x, y, width, height;
-	dom_string *view_box;
-	dom_element *child;
-	dom_exception exc;
-
-	svgtiny_setup_state_local(&state);
-
-	svgtiny_parse_position_attributes(svg, state, &x, &y, &width, &height);
-	svgtiny_parse_paint_attributes(svg, &state);
-	svgtiny_parse_font_attributes(svg, &state);
-
-	exc = dom_element_get_attribute(svg, state.interned_viewBox,
-					&view_box);
-	if (exc != DOM_NO_ERR) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_LIBDOM_ERROR;
-	}
-
-	if (view_box) {
-		svgtiny_parse_viewbox(dom_string_data(view_box),
-				      dom_string_byte_length(view_box),
-				      state.viewport_width,
-				      state.viewport_height,
-				      &state.ctm);
-		dom_string_unref(view_box);
-	}
-
-	svgtiny_parse_transform_attributes(svg, &state);
-
-	exc = dom_node_get_first_child(svg, (dom_node **) (void *) &child);
-	if (exc != DOM_NO_ERR) {
-		svgtiny_cleanup_state_local(&state);
-		return svgtiny_LIBDOM_ERROR;
-	}
-	while (child != NULL) {
-		dom_element *next;
-		dom_node_type nodetype;
-		svgtiny_code code = svgtiny_OK;
-
-		exc = dom_node_get_node_type(child, &nodetype);
-		if (exc != DOM_NO_ERR) {
-			dom_node_unref(child);
-			return svgtiny_LIBDOM_ERROR;
-		}
-		if (nodetype == DOM_ELEMENT_NODE) {
-			code = parse_element(child, &state);
-		}
-		if (code != svgtiny_OK) {
-			dom_node_unref(child);
-			svgtiny_cleanup_state_local(&state);
-			return code;
-		}
-		exc = dom_node_get_next_sibling(child,
-						(dom_node **) (void *) &next);
-		dom_node_unref(child);
-		if (exc != DOM_NO_ERR) {
-			svgtiny_cleanup_state_local(&state);
-			return svgtiny_LIBDOM_ERROR;
-		}
-		child = next;
-	}
-
-	svgtiny_cleanup_state_local(&state);
-	return svgtiny_OK;
-}
-
-
-static svgtiny_code
-parse_element(dom_element *element, struct svgtiny_parse_state *state)
-{
-	dom_exception exc;
-	dom_string *nodename;
-	svgtiny_code code = svgtiny_OK;;
-
-	exc = dom_node_get_node_name(element, &nodename);
-	if (exc != DOM_NO_ERR) {
-		return svgtiny_LIBDOM_ERROR;
-	}
-
-	if (dom_string_caseless_isequal(state->interned_svg, nodename)) {
-		code = svgtiny_parse_svg(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_g, nodename)) {
-		code = svgtiny_parse_svg(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_a, nodename)) {
-		code = svgtiny_parse_svg(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_path, nodename)) {
-		code = svgtiny_parse_path(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_rect, nodename)) {
-		code = svgtiny_parse_rect(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_circle, nodename)) {
-		code = svgtiny_parse_circle(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_ellipse, nodename)) {
-		code = svgtiny_parse_ellipse(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_line, nodename)) {
-		code = svgtiny_parse_line(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_polyline, nodename)) {
-		code = svgtiny_parse_poly(element, *state, false);
-	} else if (dom_string_caseless_isequal(state->interned_polygon, nodename)) {
-		code = svgtiny_parse_poly(element, *state, true);
-	} else if (dom_string_caseless_isequal(state->interned_text, nodename)) {
-		code = svgtiny_parse_text(element, *state);
-	} else if (dom_string_caseless_isequal(state->interned_use, nodename)) {
-		code = svgtiny_parse_use(element, *state);
-	}
-	dom_string_unref(nodename);
-	return code;
-}
-
-
-static svgtiny_code
-initialise_parse_state(struct svgtiny_parse_state *state,
-		       struct svgtiny_diagram *diagram,
-		       dom_document *document,
-		       dom_element *svg,
-		       int viewport_width,
-		       int viewport_height)
-{
-	float x, y, width, height;
-
 	memset(state, 0, sizeof(*state));
-
-	state->diagram = diagram;
-	state->document = document;
-
-#define SVGTINY_STRING_ACTION2(s,n)					\
-	if (dom_string_create_interned((const uint8_t *) #n,		\
-				       strlen(#n),			\
-				       &state->interned_##s)		\
-	    != DOM_NO_ERR) {						\
-		return svgtiny_LIBDOM_ERROR;				\
-	}
-#include "svgtiny_strings.h"
-#undef SVGTINY_STRING_ACTION2
-
-	/* get graphic dimensions */
-	state->viewport_width = viewport_width;
-	state->viewport_height = viewport_height;
-	svgtiny_parse_position_attributes(svg, *state, &x, &y, &width, &height);
-	diagram->width = width;
-	diagram->height = height;
-
-	/* set up parsing state */
-	state->viewport_width = width;
-	state->viewport_height = height;
-	state->ctm.a = 1; /*(float) viewport_width / (float) width;*/
-	state->ctm.b = 0;
-	state->ctm.c = 0;
-	state->ctm.d = 1; /*(float) viewport_height / (float) height;*/
-	state->ctm.e = 0; /*x;*/
-	state->ctm.f = 0; /*y;*/
-	/*state->style = css_base_style;
-	  state->style.font_size.value.length.value = option_font_size * 0.1;*/
-	state->fill = 0x000000;
-	state->stroke = svgtiny_TRANSPARENT;
-	state->stroke_width = 1;
-	return svgtiny_OK;
+	state->parse = parse;
+	memcpy(state->ctm, same, sizeof(same));
+	state->clip = svgtiny_NONE;
+	state->fill.kind = PAINT_COLOUR;
+	state->fill.opacity = state->stroke.opacity = 1;
+	state->stroke_width = state->fill_opacity = state->stroke_opacity = 1;
+	state->miter_limit = 4;
+	state->font_size = 16;
+	state->fill_rule = state->clip_rule = 'n';
+	state->linecap = 'b';
+	state->linejoin = 'm';
+	state->anchor = 's';
 }
 
-
-static svgtiny_code finalise_parse_state(struct svgtiny_parse_state *state)
+/** Read the style of an element and all it is in. */
+static void inherit(struct svgtiny_state *state, dom_element *element,
+		struct svgtiny_parse *parse, unsigned int depth)
 {
-	svgtiny_cleanup_state_local(state);
+	dom_node_type type = DOM_DOCUMENT_NODE;
+	dom_node *parent = NULL;
+	struct svgtiny_own own;
 
-#define SVGTINY_STRING_ACTION2(s,n)				\
-	if (state->interned_##s != NULL)			\
-		dom_string_unref(state->interned_##s);
-#include "svgtiny_strings.h"
-#undef SVGTINY_STRING_ACTION2
-	return svgtiny_OK;
+	if (depth < DEPTH_MAX)
+		dom_node_get_parent_node(element, &parent);
+	if (parent != NULL)
+		dom_node_get_node_type(parent, &type);
+	if (type == DOM_ELEMENT_NODE)
+		inherit(state, (dom_element *) parent, parse, depth + 1);
+	else
+		svgtiny_start_state(state, parse);
+	if (parent != NULL)
+		dom_node_unref(parent);
+	svgtiny_read_style(element, state, &own);
+	svgtiny_end_style(&own);
 }
-
-
-static svgtiny_code get_svg_element(dom_document *document, dom_element **svg_out)
-{
-	dom_exception exc;
-	dom_element *svg;
-	dom_string *svg_name;
-	lwc_string *svg_name_lwc;
-
-	/* find root <svg> element */
-	exc = dom_document_get_document_element(document, &svg);
-	if (exc != DOM_NO_ERR) {
-		return svgtiny_LIBDOM_ERROR;
-	}
-        if (svg == NULL) {
-                /* no root element */
-		return svgtiny_SVG_ERROR;
-        }
-
-	/* ensure root element is <svg> */
-	exc = dom_node_get_node_name(svg, &svg_name);
-	if (exc != DOM_NO_ERR) {
-		dom_node_unref(svg);
-		return svgtiny_LIBDOM_ERROR;
-	}
-	if (lwc_intern_string("svg", 3 /* SLEN("svg") */,
-			      &svg_name_lwc) != lwc_error_ok) {
-		dom_string_unref(svg_name);
-		dom_node_unref(svg);
-		return svgtiny_LIBDOM_ERROR;
-	}
-	if (!dom_string_caseless_lwc_isequal(svg_name, svg_name_lwc)) {
-		lwc_string_unref(svg_name_lwc);
-		dom_string_unref(svg_name);
-		dom_node_unref(svg);
-		return svgtiny_NOT_SVG;
-	}
-
-	lwc_string_unref(svg_name_lwc);
-	dom_string_unref(svg_name);
-
-	*svg_out = svg;
-
-	return svgtiny_OK;
-}
-
-
-static svgtiny_code
-svg_document_from_buffer(uint8_t *buffer, size_t size, dom_document **document_out)
-{
-	dom_xml_parser *parser;
-	dom_xml_error err;
-	dom_document *document;
-
-	parser = dom_xml_parser_create(NULL, NULL, ignore_msg, NULL, &document);
-	if (parser == NULL)
-		return svgtiny_LIBDOM_ERROR;
-
-	err = dom_xml_parser_parse_chunk(parser, buffer, size);
-	if (err != DOM_XML_OK) {
-		dom_node_unref(document);
-		dom_xml_parser_destroy(parser);
-		return svgtiny_LIBDOM_ERROR;
-	}
-
-	err = dom_xml_parser_completed(parser);
-	if (err != DOM_XML_OK) {
-		dom_node_unref(document);
-		dom_xml_parser_destroy(parser);
-		return svgtiny_LIBDOM_ERROR;
-	}
-
-	/* We're done parsing, drop the parser.
-	 * We now own the document entirely.
-	 */
-	dom_xml_parser_destroy(parser);
-
-	*document_out = document;
-
-	return svgtiny_OK;
-}
-
 
 /**
- * Add a svgtiny_shape to the svgtiny_diagram.
+ * Get the style for the children of an element that is not drawn where it is.
  *
- * library internal interface
+ * \param state    set to the style, the place is the one of the document
+ * \param element  the element
+ * \param parse    what is known about the document
  */
-struct svgtiny_shape *svgtiny_add_shape(struct svgtiny_parse_state *state)
+void svgtiny_inherit_state(struct svgtiny_state *state, dom_element *element,
+		struct svgtiny_parse *parse)
 {
+	inherit(state, element, parse, 0);
+}
+
+/** Get the start of the space that is left for a word like Mid. */
+static float align(const char *word, float space)
+{
+	return strncmp(word, "Mid", 3) == 0 ? space / 2 :
+			strncmp(word, "Max", 3) == 0 ? space : 0;
+}
+
+/**
+ * Fit the view box of an element in a rectangle.
+ *
+ * \param own           the element
+ * \param width         size of the rectangle
+ * \param height        size of the rectangle
+ * \param m             set to the matrix from the view box to the rectangle,
+ *                      only zeros if nothing can be seen
+ * \param inner_width   set to the size of the view box
+ * \param inner_height  set to the size of the view box
+ */
+void svgtiny_fit_box(const struct svgtiny_own *own, float width, float height,
+		float m[6], float *inner_width, float *inner_height)
+{
+	const struct svgtiny_text *ratio = &own->value[VALUE_RATIO];
+	char text[64] = "xMidYMid";
+	const char *place = text;
+	float box[4], sx, sy;
+
+	memcpy(m, same, sizeof(same));
+	*inner_width = width;
+	*inner_height = height;
+	if (svgtiny_numbers(own->value[VALUE_VIEW_BOX], box, 4) != 4)
+		return;
+	if (!(box[2] > 0 && box[3] > 0 && width > 0 && height > 0)) {
+		memset(m, 0, sizeof(same));
+		return;
+	}
+	if (ratio->s != NULL && ratio->n < sizeof(text)) {
+		memcpy(text, ratio->s, ratio->n);
+		text[ratio->n] = '\0';
+	}
+	place += strspn(place, " \t\r\n");
+	*inner_width = box[2];
+	*inner_height = box[3];
+	sx = width / box[2];
+	sy = height / box[3];
+	if (strncmp(place, "none", 4) != 0) {
+		bool slice = strstr(place, "slice") != NULL;
+		float one = (sx < sy) == slice ? sy : sx;
+
+		if (strlen(place) < 8)
+			place = "xMidYMid";
+		m[4] = align(place + 1, width - box[2] * one);
+		m[5] = align(place + 5, height - box[3] * one);
+		sx = sy = one;
+	}
+	m[0] = sx;
+	m[3] = sy;
+	m[4] -= box[0] * sx;
+	m[5] -= box[1] * sy;
+}
+
+/** Add an empty shape to the drawing, NULL without memory. */
+static struct svgtiny_shape *add_shape(struct svgtiny_parse *parse)
+{
+	struct svgtiny_diagram *d = parse->diagram;
 	struct svgtiny_shape *shape;
 
-	shape = realloc(state->diagram->shape,
-			(state->diagram->shape_count + 1) *
-			sizeof (state->diagram->shape[0]));
-	if (shape != NULL) {
-		state->diagram->shape = shape;
-
-		shape += state->diagram->shape_count;
-		shape->path = 0;
-		shape->path_length = 0;
-		shape->text = 0;
-		shape->fill = state->fill;
-		shape->stroke = state->stroke;
-		shape->stroke_width = lroundf((float) state->stroke_width *
-					      (state->ctm.a + state->ctm.d) / 2.0);
-		if (0 < state->stroke_width && shape->stroke_width == 0)
-			shape->stroke_width = 1;
+	shape = svgtiny_grow(d->shape, d->shape_count, sizeof(*shape));
+	if (shape == NULL) {
+		parse->failed = true;
+		return NULL;
 	}
+	d->shape = shape;
+	shape += d->shape_count++;
+	memset(shape, 0, sizeof(*shape));
+	memcpy(shape->matrix, same, sizeof(same));
+	shape->fill = shape->stroke = svgtiny_TRANSPARENT;
+	shape->fill_paint = shape->stroke_paint = svgtiny_NONE;
+	shape->clip = svgtiny_NONE;
+	shape->fill_opacity = shape->stroke_opacity = 1;
+	shape->group_opacity = 1;
 	return shape;
 }
 
+/** Add a clip that takes over a list of paths, svgtiny_NONE if it fails. */
+static int add_clip(struct svgtiny_parse *parse, int outer,
+		struct svgtiny_clip_path *part, unsigned int count)
+{
+	struct svgtiny_diagram *d = parse->diagram;
+	struct svgtiny_clip *clip;
+	unsigned int i;
+
+	clip = svgtiny_grow(d->clip, d->clip_count, sizeof(*clip));
+	if (clip == NULL) {
+		parse->failed = true;
+		for (i = 0; i < count; i++)
+			free(part[i].path);
+		free(part);
+		return svgtiny_NONE;
+	}
+	d->clip = clip;
+	clip[d->clip_count] = (struct svgtiny_clip) { outer, part, count };
+	return d->clip_count++;
+}
+
+/** Make the path of a rectangle. */
+static float *rect_path(float x, float y, float w, float h)
+{
+	const float all[RECT_LENGTH] = { svgtiny_PATH_MOVE, x, y,
+			svgtiny_PATH_LINE, x + w, y, svgtiny_PATH_LINE, x + w,
+			y + h, svgtiny_PATH_LINE, x, y + h,
+			svgtiny_PATH_CLOSE };
+	float *p = malloc(sizeof(all));
+
+	if (p != NULL)
+		memcpy(p, all, sizeof(all));
+	return p;
+}
+
+/** Hide what is outside of a rectangle. */
+static void clip_rect(struct svgtiny_state *state, float w, float h)
+{
+	struct svgtiny_clip_path *part;
+
+	if (state->parse->clipping || state->parse->measuring)
+		return;
+	part = calloc(1, sizeof(*part));
+	if (part != NULL)
+		part->path = rect_path(0, 0, w, h);
+	if (part == NULL || part->path == NULL) {
+		free(part);
+		state->parse->failed = true;
+		return;
+	}
+	part->path_length = RECT_LENGTH;
+	transform_path(part->path, RECT_LENGTH, state->ctm);
+	state->clip = add_clip(state->parse, state->clip, part, 1);
+}
+
+/** Tell if a clip is a straight rectangle around a box. */
+static bool is_around(const struct svgtiny_clip *clip, const float box[4])
+{
+	const float *p;
+	float around[4], slack;
+
+	if (clip->part_count != 1 || clip->part[0].path_length != RECT_LENGTH)
+		return false;
+	p = clip->part[0].path;
+	if (p[3] != svgtiny_PATH_LINE || p[6] != svgtiny_PATH_LINE ||
+			p[9] != svgtiny_PATH_LINE ||
+			p[12] != svgtiny_PATH_CLOSE ||
+			!((p[1] == p[10] && p[2] == p[5] && p[4] == p[7] &&
+			p[8] == p[11]) || (p[1] == p[4] && p[5] == p[8] &&
+			p[7] == p[10] && p[11] == p[2])))
+		return false;
+	svgtiny_path_box(p, RECT_LENGTH, same, around);
+	slack = (around[2] - around[0] + around[3] - around[1]) * 1e-4f;
+	return box[0] >= around[0] - slack && box[1] >= around[1] - slack &&
+			box[2] <= around[2] + slack &&
+			box[3] <= around[3] + slack;
+}
+
+/** Leave out clips that do not hide anything of a shape. */
+static int needed_clip(const struct svgtiny_diagram *d, int clip,
+		const struct svgtiny_shape *shape)
+{
+	float box[4], far;
+
+	if (clip == svgtiny_NONE)
+		return clip;
+	svgtiny_path_box(shape->path, shape->path_length, shape->matrix, box);
+	if (shape->stroke != svgtiny_TRANSPARENT ||
+			shape->stroke_paint != svgtiny_NONE) {
+		far = shape->stroke_width / 2 * hypotf(hypotf(shape->matrix[0],
+				shape->matrix[1]), hypotf(shape->matrix[2],
+				shape->matrix[3]));
+		if (shape->round_join == 0 && shape->bevel_join == 0)
+			far *= shape->miter_limit;
+		box[0] -= far;
+		box[1] -= far;
+		box[2] += far;
+		box[3] += far;
+	}
+	while (clip != svgtiny_NONE && is_around(&d->clip[clip], box))
+		clip = d->clip[clip].outer;
+	return clip;
+}
+
+/** Tell if a paint can be seen. */
+static bool is_seen(const struct svgtiny_paint_value *v)
+{
+	return v->kind != PAINT_NONE || v->id[0] != '\0';
+}
+
+/** Find the colour or the paint for a fill or a stroke. */
+static int find_colour(const struct svgtiny_state *state,
+		const struct svgtiny_paint_value *v, const float *p,
+		unsigned int n, const float *to_diagram, svgtiny_colour *colour,
+		float *opacity)
+{
+	float one = 1;
+	int paint = svgtiny_NONE;
+
+	*colour = svgtiny_TRANSPARENT;
+	if (v->kind == PAINT_COLOUR) {
+		*colour = v->colour;
+		one = v->opacity;
+	} else if (v->kind == PAINT_CURRENT) {
+		*colour = state->colour;
+	}
+	if (v->id[0] != '\0')
+		paint = svgtiny_make_paint(state, v->id, p, n, to_diagram,
+				colour, &one);
+	*opacity *= one;
+	return paint;
+}
+
+/** Set how a shape is stroked. */
+static void set_stroke(struct svgtiny_shape *shape,
+		const struct svgtiny_state *state)
+{
+	shape->stroke_width = state->stroke_width;
+	shape->round_end = state->linecap == 'r';
+	shape->square_end = state->linecap == 's';
+	shape->round_join = state->linejoin == 'r';
+	shape->bevel_join = state->linejoin == 'b';
+	shape->miter_limit = state->miter_limit;
+	if (state->dash_count == 0)
+		return;
+	shape->dash = malloc(state->dash_count * sizeof(*shape->dash));
+	if (shape->dash == NULL) {
+		state->parse->failed = true;
+		return;
+	}
+	memcpy(shape->dash, state->dash, state->dash_count *
+			sizeof(*shape->dash));
+	shape->dash_count = state->dash_count;
+	shape->dash_start = state->dash_start;
+}
+
+/** Add a path with a fill, a stroke or both. */
+static void emit_path(const struct svgtiny_state *state, float *p,
+		unsigned int n, bool fill, bool stroke, bool fixed)
+{
+	const float *to_diagram = fixed ? state->ctm : NULL;
+	svgtiny_colour colour[2] = { svgtiny_TRANSPARENT,
+			svgtiny_TRANSPARENT };
+	int paint[2] = { svgtiny_NONE, svgtiny_NONE };
+	float opacity[2] = { state->fill_opacity, state->stroke_opacity };
+	struct svgtiny_shape *shape;
+
+	if (fill)
+		paint[0] = find_colour(state, &state->fill, p, n, to_diagram,
+				&colour[0], &opacity[0]);
+	if (stroke)
+		paint[1] = find_colour(state, &state->stroke, p, n, to_diagram,
+				&colour[1], &opacity[1]);
+	if (state->parse->measuring == false && state->parse->clipping ==
+			false && paint[0] == svgtiny_NONE && paint[1] ==
+			svgtiny_NONE && colour[0] == svgtiny_TRANSPARENT &&
+			colour[1] == svgtiny_TRANSPARENT) {
+		free(p);
+		return;
+	}
+	shape = add_shape(state->parse);
+	if (shape == NULL) {
+		free(p);
+		return;
+	}
+	shape->path = p;
+	shape->path_length = n;
+	shape->fill = colour[0];
+	shape->stroke = colour[1];
+	shape->fill_paint = paint[0];
+	shape->stroke_paint = paint[1];
+	shape->fill_opacity = opacity[0];
+	shape->stroke_opacity = opacity[1];
+	shape->even_odd = state->parse->clipping ? state->clip_rule == 'e' :
+			state->fill_rule == 'e';
+	if (stroke || state->parse->measuring)
+		set_stroke(shape, state);
+	if (fixed)
+		transform_path(p, n, state->ctm);
+	else
+		memcpy(shape->matrix, state->ctm, sizeof(shape->matrix));
+	shape->clip = needed_clip(state->parse->diagram, state->clip, shape);
+}
+
+/** Draw a path with the style of its element. The path is freed. */
+static void draw_path(const struct svgtiny_state *state, float *p,
+		unsigned int n, bool fixed)
+{
+	struct svgtiny_parse *parse = state->parse;
+	bool fill = is_seen(&state->fill) && state->fill_opacity > 0;
+	bool stroke = is_seen(&state->stroke) && state->stroke_opacity > 0 &&
+			state->stroke_width > 0;
+	float *copy;
+
+	if (is_usable(state->ctm) == false || (state->invisible &&
+			parse->measuring == false)) {
+		free(p);
+		return;
+	}
+	if (parse->clipping || parse->measuring) {
+		stroke = parse->measuring && stroke && fixed == false;
+		emit_path(state, p, n, false, false, false);
+		if (stroke == false && parse->diagram->shape_count > 0)
+			parse->diagram->shape[parse->diagram->shape_count -
+					1].stroke_width = 0;
+		return;
+	}
+	if (state->stroke_first && fill && stroke) {
+		copy = malloc(n * sizeof(*copy));
+		if (copy == NULL) {
+			parse->failed = true;
+		} else {
+			memcpy(copy, p, n * sizeof(*copy));
+			emit_path(state, copy, n, false, true, fixed);
+			stroke = false;
+		}
+	}
+	emit_path(state, p, n, fill, stroke, fixed && stroke);
+}
 
 /**
- * Apply the current transformation matrix to a path.
+ * Make the path of an ellipse, or of a rectangle with round corners.
  *
- * library internal interface
+ * \param first  corner to start with: 0 at the top right, 1 at the bottom
+ *               right
  */
-void
-svgtiny_transform_path(float *p,
-		       unsigned int n,
-		       struct svgtiny_parse_state *state)
+static float *round_path(float x, float y, float w, float h, float rx,
+		float ry, unsigned int first, unsigned int *n)
 {
-	unsigned int j;
+	const float corner[4][6] = {
+		{ x + w - rx, y, x + w, y, x + w, y + ry },
+		{ x + w, y + h - ry, x + w, y + h, x + w - rx, y + h },
+		{ x + rx, y + h, x, y + h, x, y + h - ry },
+		{ x, y + ry, x, y, x + rx, y }
+	};
+	float *p = malloc((4 * 10 + 4) * sizeof(*p));
+	bool straight = rx * 2 < w || ry * 2 < h;
+	unsigned int i, c = 0;
 
-	for (j = 0; j != n; ) {
-		unsigned int points = 0;
-		unsigned int k;
-		switch ((int) p[j]) {
-		case svgtiny_PATH_MOVE:
-		case svgtiny_PATH_LINE:
-			points = 1;
-			break;
-		case svgtiny_PATH_CLOSE:
-			points = 0;
-			break;
-		case svgtiny_PATH_BEZIER:
-			points = 3;
-			break;
-		default:
-			assert(0);
+	if (p == NULL)
+		return NULL;
+	p[c++] = svgtiny_PATH_MOVE;
+	p[c++] = corner[(first + 3) % 4][4];
+	p[c++] = corner[(first + 3) % 4][5];
+	for (i = 0; i < 4; i++) {
+		const float *k = corner[(first + i) % 4];
+
+		if (straight) {
+			p[c++] = svgtiny_PATH_LINE;
+			p[c++] = k[0];
+			p[c++] = k[1];
 		}
-		j++;
-		for (k = 0; k != points; k++) {
-			float x0 = p[j], y0 = p[j + 1];
-			float x = state->ctm.a * x0 + state->ctm.c * y0 +
-				state->ctm.e;
-			float y = state->ctm.b * x0 + state->ctm.d * y0 +
-				state->ctm.f;
-			p[j] = x;
-			p[j + 1] = y;
-			j += 2;
+		p[c++] = svgtiny_PATH_BEZIER;
+		p[c++] = k[0] + (k[2] - k[0]) * KAPPA;
+		p[c++] = k[1] + (k[3] - k[1]) * KAPPA;
+		p[c++] = k[4] + (k[2] - k[4]) * KAPPA;
+		p[c++] = k[5] + (k[3] - k[5]) * KAPPA;
+		p[c++] = k[4];
+		p[c++] = k[5];
+	}
+	p[c++] = svgtiny_PATH_CLOSE;
+	*n = c;
+	return p;
+}
+
+/** Make the path of a polygon or of lines. */
+static float *poly_path(struct svgtiny_text t, bool closed, unsigned int *n)
+{
+	float *p, *all;
+
+	if (t.s == NULL || t.n > 1 << 24)
+		return NULL;
+	p = malloc((3 * t.n / 2 + 8) * sizeof(*p));
+	if (p == NULL)
+		return NULL;
+	svgtiny_parse_poly_points(t.s, t.n, p, n);
+	if (*n == 0) {
+		free(p);
+		return NULL;
+	}
+	p[0] = svgtiny_PATH_MOVE;
+	if (closed)
+		p[(*n)++] = svgtiny_PATH_CLOSE;
+	all = realloc(p, *n * sizeof(*p));
+	return all != NULL ? all : p;
+}
+
+/** Make the path of an element, NULL if there is nothing to draw. */
+static float *make_path(enum svgtiny_element type,
+		const struct svgtiny_state *state,
+		const struct svgtiny_own *own, unsigned int *n)
+{
+	const struct svgtiny_text *t = own->value;
+	float w = state->viewport_width, h = state->viewport_height;
+	float x, y, rx, ry, *p = NULL;
+
+	*n = 0;
+	switch (type) {
+	case ELEMENT_PATH:
+		if (t[VALUE_D].s == NULL || svgtiny_parse_path_data(
+				t[VALUE_D].s, t[VALUE_D].n, &p, n) !=
+				svgtiny_OK)
+			return NULL;
+		return p;
+	case ELEMENT_POLYGON:
+	case ELEMENT_POLYLINE:
+		return poly_path(t[VALUE_POINTS], type == ELEMENT_POLYGON, n);
+	case ELEMENT_LINE:
+		p = malloc(6 * sizeof(*p));
+		if (p == NULL)
+			return NULL;
+		p[0] = svgtiny_PATH_MOVE;
+		p[1] = svgtiny_length(t[VALUE_X1], state, w, 0);
+		p[2] = svgtiny_length(t[VALUE_Y1], state, h, 0);
+		p[3] = svgtiny_PATH_LINE;
+		p[4] = svgtiny_length(t[VALUE_X2], state, w, 0);
+		p[5] = svgtiny_length(t[VALUE_Y2], state, h, 0);
+		*n = 6;
+		return p;
+	case ELEMENT_CIRCLE:
+	case ELEMENT_ELLIPSE:
+		x = svgtiny_length(t[VALUE_CX], state, w, 0);
+		y = svgtiny_length(t[VALUE_CY], state, h, 0);
+		if (type == ELEMENT_CIRCLE) {
+			rx = ry = svgtiny_length(t[VALUE_R], state,
+					hypotf(w, h) * (float) M_SQRT1_2, 0);
+		} else {
+			rx = svgtiny_length(t[VALUE_RX], state, w, -1);
+			ry = svgtiny_length(t[VALUE_RY], state, h, rx);
+			if (rx < 0)
+				rx = ry;
 		}
+		if (!(rx > 0 && ry > 0))
+			return NULL;
+		return round_path(x - rx, y - ry, 2 * rx, 2 * ry, rx, ry, 1,
+				n);
+	default:
+		break;
+	}
+	x = svgtiny_length(t[VALUE_X], state, w, 0);
+	y = svgtiny_length(t[VALUE_Y], state, h, 0);
+	rx = svgtiny_length(t[VALUE_RX], state, w, -1);
+	ry = svgtiny_length(t[VALUE_RY], state, h, -1);
+	w = svgtiny_length(t[VALUE_WIDTH], state, w, 0);
+	h = svgtiny_length(t[VALUE_HEIGHT], state, h, 0);
+	if (!(w > 0 && h > 0))
+		return NULL;
+	if (rx < 0)
+		rx = ry;
+	if (ry < 0)
+		ry = rx;
+	rx = fminf(rx, w / 2);
+	ry = fminf(ry, h / 2);
+	if (rx > 0 && ry > 0)
+		return round_path(x, y, w, h, rx, ry, 0, n);
+	*n = RECT_LENGTH;
+	return rect_path(x, y, w, h);
+}
+
+/** Draw the children of an element. */
+void svgtiny_draw_children(dom_element *element,
+		const struct svgtiny_state *state)
+{
+	dom_node *child = NULL, *next;
+	dom_node_type type;
+
+	dom_node_get_first_child(element, &child);
+	while (child != NULL) {
+		type = DOM_TEXT_NODE;
+		dom_node_get_node_type(child, &type);
+		if (type == DOM_ELEMENT_NODE)
+			draw_element((dom_element *) child, state, NULL);
+		next = NULL;
+		if (state->parse->failed == false)
+			dom_node_get_next_sibling(child, &next);
+		dom_node_unref(child);
+		child = next;
 	}
 }
 
+/** Draw the first child of an element that can be drawn. */
+static void draw_switch(dom_element *element,
+		const struct svgtiny_state *state)
+{
+	dom_node *child = NULL, *next;
+	enum svgtiny_element type;
+	char text[32];
+	bool done = false;
+
+	dom_node_get_first_child(element, &child);
+	while (child != NULL) {
+		type = svgtiny_element_type(child);
+		if (done == false && type != ELEMENT_NONE &&
+				(svgtiny_get_attribute((dom_element *) child,
+				"systemLanguage", text, sizeof(text)) ==
+				false || strncmp(text, "en", 2) == 0)) {
+			draw_element((dom_element *) child, state, NULL);
+			done = true;
+		}
+		next = NULL;
+		if (done == false)
+			dom_node_get_next_sibling(child, &next);
+		dom_node_unref(child);
+		child = next;
+	}
+}
+
+/**
+ * Draw the children of an element in another drawing.
+ *
+ * \param element    the element
+ * \param state      style and place to start with
+ * \param clipping   the shapes are for a clip
+ * \param measuring  the shapes are only for their places
+ * \return the drawing, or NULL without memory
+ */
+static struct svgtiny_diagram *draw_apart(dom_element *element,
+		struct svgtiny_state *state, bool clipping, bool measuring)
+{
+	struct svgtiny_parse *parse = state->parse;
+	struct svgtiny_diagram *outer = parse->diagram, *d = svgtiny_create();
+	bool was_clipping = parse->clipping, was_measuring = parse->measuring;
+
+	if (d == NULL) {
+		parse->failed = true;
+		return NULL;
+	}
+	parse->diagram = d;
+	parse->clipping = clipping;
+	parse->measuring = measuring;
+	state->clip = svgtiny_NONE;
+	parse->servers++;
+	svgtiny_draw_children(element, state);
+	parse->servers--;
+	parse->clipping = was_clipping;
+	parse->measuring = was_measuring;
+	parse->diagram = outer;
+	return d;
+}
+
+/** Find the box of all in an element, in the space of its children. */
+static void measure(dom_element *element, const struct svgtiny_state *state,
+		bool stroke, float box[4])
+{
+	struct svgtiny_state in = *state;
+	struct svgtiny_diagram *d;
+	float one[4], w;
+	unsigned int i;
+
+	box[0] = box[1] = INFINITY;
+	box[2] = box[3] = -INFINITY;
+	memcpy(in.ctm, same, sizeof(same));
+	if (state->parse->servers >= 8)
+		return;
+	d = draw_apart(element, &in, false, true);
+	if (d == NULL)
+		return;
+	for (i = 0; i < d->shape_count; i++) {
+		svgtiny_path_box(d->shape[i].path, d->shape[i].path_length,
+				d->shape[i].matrix, one);
+		w = stroke ? d->shape[i].stroke_width / 2 *
+				scale_of(d->shape[i].matrix) : 0;
+		if (one[0] <= one[2]) {
+			add_point(box, one[0] - w, one[1] - w);
+			add_point(box, one[2] + w, one[3] + w);
+		}
+	}
+	svgtiny_free(d);
+}
+
+/** Get the box of an element as place and size, only zeros if empty. */
+static void element_box(dom_element *element,
+		const struct svgtiny_state *state, const float *p,
+		unsigned int n, bool stroke, float box[4])
+{
+	float w = 0;
+
+	if (p != NULL) {
+		svgtiny_path_box(p, n, same, box);
+		if (stroke && is_seen(&state->stroke))
+			w = state->stroke_width / 2;
+	} else {
+		measure(element, state, stroke, box);
+	}
+	if (!(box[0] <= box[2])) {
+		memset(box, 0, 4 * sizeof(*box));
+		return;
+	}
+	box[0] -= w;
+	box[1] -= w;
+	box[2] += w - box[0];
+	box[3] += w - box[1];
+}
+
+/** Read the point around which an element is transformed. */
+static void read_origin(struct svgtiny_text t,
+		const struct svgtiny_state *state, const float box[4],
+		float *x, float *y)
+{
+	struct svgtiny_text word[2] = { { NULL, 0 }, { NULL, 0 } }, swap;
+	float v[2];
+	size_t i, n = 0;
+	int k;
+
+	for (i = 0; i < t.n && n < 2; n++) {
+		while (i < t.n && strchr(" \t\r\n,", t.s[i]) != NULL)
+			i++;
+		word[n].s = t.s + i;
+		while (i < t.n && strchr(" \t\r\n,", t.s[i]) == NULL)
+			i++;
+		word[n].n = t.s + i - word[n].s;
+	}
+	if ((word[0].n > 0 && (*word[0].s == 't' || *word[0].s == 'b')) ||
+			(word[1].n > 0 && (*word[1].s == 'l' ||
+			*word[1].s == 'r'))) {
+		swap = word[0];
+		word[0] = word[1];
+		word[1] = swap;
+	}
+	for (k = 0; k < 2; k++) {
+		char first = word[k].n > 0 ? *word[k].s : 'c';
+
+		v[k] = first == 'c' ? box[2 + k] / 2 : first == 'l' ||
+				first == 't' ? 0 : first == 'r' ||
+				first == 'b' ? box[2 + k] :
+				svgtiny_length(word[k], state, box[2 + k], 0);
+	}
+	*x = v[0];
+	*y = v[1];
+}
+
+/** Apply the transform of an element to the place in its state. */
+static void apply_transform(dom_element *element, struct svgtiny_state *state,
+		const struct svgtiny_own *own, const float *p, unsigned int n)
+{
+	const struct svgtiny_text *t = own->value;
+	float box[4] = { 0, 0, state->viewport_width, state->viewport_height };
+	float v[10], o[4] = { 0, 0, 0, 0 }, m[6], one[6], x, y;
+
+	if (t[VALUE_TRANSFORM].s == NULL && t[VALUE_CSS_TRANSFORM].s == NULL &&
+			t[VALUE_FULL_MATRIX].s == NULL)
+		return;
+	if (own->box != BOX_VIEW)
+		element_box(element, state, p, n, own->box == BOX_STROKE &&
+				own->fixed_stroke == false, box);
+	if (svgtiny_numbers(t[VALUE_FULL_ORIGIN], o, 4) == 4) {
+		x = o[0] + o[1] * box[2];
+		y = o[2] + o[3] * box[3];
+	} else if (t[VALUE_ORIGIN].s != NULL) {
+		read_origin(t[VALUE_ORIGIN], state, box, &x, &y);
+	} else {
+		x = y = 0;
+	}
+	x += box[0];
+	y += box[1];
+	translate(state->ctm, x, y);
+	if (svgtiny_numbers(t[VALUE_FULL_MATRIX], v, 10) == 10) {
+		v[4] += v[6] * box[2] + v[7] * box[3];
+		v[5] += v[8] * box[2] + v[9] * box[3];
+		svgtiny_multiply(state->ctm, v, m);
+		memcpy(state->ctm, m, sizeof(m));
+	}
+	if (svgtiny_parse_transform(t[VALUE_CSS_TRANSFORM], true, state,
+			box + 2, one) || svgtiny_parse_transform(
+			t[VALUE_TRANSFORM], false, state, box + 2, one)) {
+		svgtiny_multiply(state->ctm, one, m);
+		memcpy(state->ctm, m, sizeof(m));
+	}
+	translate(state->ctm, -x, -y);
+}
+
+/** Take the paths of the shapes in a drawing as parts of a clip. */
+static struct svgtiny_clip_path *take_paths(struct svgtiny_diagram *d,
+		unsigned int *count)
+{
+	struct svgtiny_clip_path *part;
+	unsigned int i, n = 0;
+
+	part = calloc(d->shape_count + 1, sizeof(*part));
+	for (i = 0; i < d->shape_count && part != NULL; i++) {
+		struct svgtiny_shape *shape = &d->shape[i];
+
+		if (shape->path == NULL)
+			continue;
+		transform_path(shape->path, shape->path_length, shape->matrix);
+		part[n].path = shape->path;
+		part[n].path_length = shape->path_length;
+		part[n++].even_odd = shape->even_odd;
+		shape->path = NULL;
+	}
+	*count = n;
+	return part;
+}
+
+/** Get the place for the content of a clip or a mask. */
+static void content_matrix(dom_element *server, const char *units,
+		dom_element *element, const float *p, unsigned int n,
+		const struct svgtiny_state *state, float m[6])
+{
+	float box[4], place[6] = { 1, 0, 0, 1, 0, 0 };
+	char text[32];
+
+	memcpy(m, state->ctm, sizeof(state->ctm));
+	if (svgtiny_get_attribute(server, units, text, sizeof(text)) ==
+			false || strcmp(text, "objectBoundingBox") != 0)
+		return;
+	element_box(element, state, p, n, false, box);
+	place[0] = box[2];
+	place[3] = box[3];
+	place[4] = box[0];
+	place[5] = box[1];
+	svgtiny_multiply(state->ctm, place, m);
+}
+
+/** Add the clip of an element to its state. */
+static void apply_clip(dom_element *element, struct svgtiny_state *state,
+		const char *id, const float *p, unsigned int n)
+{
+	struct svgtiny_parse *parse = state->parse;
+	struct svgtiny_clip_path *part;
+	struct svgtiny_diagram *d;
+	struct svgtiny_state in;
+	struct svgtiny_own own;
+	dom_element *server;
+	unsigned int count;
+
+	if (id[0] == '\0' || parse->clipping || parse->measuring ||
+			parse->servers >= 4)
+		return;
+	server = svgtiny_find(parse, id);
+	if (server == NULL)
+		return;
+	if (svgtiny_element_type((dom_node *) server) == ELEMENT_CLIP_PATH) {
+		svgtiny_inherit_state(&in, server, parse);
+		in.depth = state->depth + 1;
+		in.viewport_width = state->viewport_width;
+		in.viewport_height = state->viewport_height;
+		content_matrix(server, "clipPathUnits", element, p, n, state,
+				in.ctm);
+		svgtiny_read_style(server, &in, &own);
+		if (strcmp(own.clip, id) != 0) {
+			parse->servers++;
+			apply_clip(element, state, own.clip, p, n);
+			parse->servers--;
+		}
+		apply_transform(server, &in, &own, NULL, 0);
+		svgtiny_end_style(&own);
+		d = draw_apart(server, &in, true, false);
+		part = d != NULL ? take_paths(d, &count) : NULL;
+		if (part != NULL)
+			state->clip = add_clip(parse, state->clip, part,
+					count);
+		else
+			parse->failed = true;
+		if (d != NULL)
+			svgtiny_free(d);
+	}
+	dom_node_unref(server);
+}
+
+/** Tell if a text has a word. */
+static bool has_word(struct svgtiny_text t, const char *word)
+{
+	return memmem(t.s, t.n, word, strlen(word)) != NULL;
+}
+
+/** Add a clip that is a basic shape of CSS to the state of an element. */
+static void apply_shape(dom_element *element, struct svgtiny_state *state,
+		const struct svgtiny_own *own, const float *p, unsigned int n)
+{
+	struct svgtiny_parse *parse = state->parse;
+	struct svgtiny_text t = own->shape;
+	float box[4] = { 0, 0, state->viewport_width, state->viewport_height };
+	struct svgtiny_clip_path *part;
+	unsigned int count = 0;
+	char *text;
+
+	if (t.s == NULL || t.n == 0 || parse->clipping || parse->measuring ||
+			parse->servers >= 4)
+		return;
+	if (has_word(t, "view-box") == false)
+		element_box(element, state, p, n, has_word(t, "fill-box") ==
+				false && has_word(t, "content-box") == false &&
+				has_word(t, "padding-box") == false, box);
+	text = strndup(t.s, t.n);
+	part = calloc(1, sizeof(*part));
+	if (text != NULL && part != NULL) {
+		part->path = svgtiny_shape_path(text, box, &part->path_length,
+				&part->even_odd);
+		if (part->path != NULL && part->path_length > 0) {
+			transform_path(part->path, part->path_length,
+					state->ctm);
+			count = 1;
+		}
+		state->clip = add_clip(parse, state->clip, part, count);
+	} else {
+		free(part);
+		parse->failed = true;
+	}
+	free(text);
+}
+
+/** Tell if a mask only hides what is outside of its paths. */
+static bool is_plain_mask(const struct svgtiny_diagram *d, bool alpha)
+{
+	unsigned int i;
+
+	for (i = 0; i < d->shape_count; i++) {
+		const struct svgtiny_shape *shape = &d->shape[i];
+
+		if (shape->path == NULL || shape->clip != svgtiny_NONE ||
+				shape->fill_paint != svgtiny_NONE ||
+				shape->stroke_paint != svgtiny_NONE ||
+				shape->stroke != svgtiny_TRANSPARENT ||
+				shape->fill_opacity < 0.999f ||
+				(alpha == false && shape->fill != 0xffffff))
+			return false;
+	}
+	return true;
+}
+
+/**
+ * Find the mask of an element. A simple one is added to the clip.
+ *
+ * \param alpha  updated with whether the opacity of the mask counts
+ * \return a drawing for the mask, or NULL
+ */
+static struct svgtiny_diagram *make_mask(dom_element *element,
+		struct svgtiny_state *state, const struct svgtiny_own *own,
+		const float *p, unsigned int n, int *alpha)
+{
+	struct svgtiny_parse *parse = state->parse;
+	struct svgtiny_diagram *d = NULL;
+	struct svgtiny_clip_path *part;
+	struct svgtiny_state in;
+	struct svgtiny_own mask;
+	dom_element *server;
+	unsigned int count;
+
+	if (own->mask[0] == '\0' || parse->clipping || parse->measuring ||
+			parse->servers >= 4)
+		return NULL;
+	server = svgtiny_find(parse, own->mask);
+	if (server == NULL)
+		return NULL;
+	if (svgtiny_element_type((dom_node *) server) == ELEMENT_MASK) {
+		svgtiny_inherit_state(&in, server, parse);
+		in.depth = state->depth + 1;
+		in.viewport_width = state->viewport_width;
+		in.viewport_height = state->viewport_height;
+		content_matrix(server, "maskContentUnits", element, p, n,
+				state, in.ctm);
+		svgtiny_read_style(server, &in, &mask);
+		*alpha = own->mask_mode == 0 ? mask.mask_alpha :
+				own->mask_mode == 'a';
+		svgtiny_end_style(&mask);
+		d = draw_apart(server, &in, false, false);
+		if (d != NULL && is_plain_mask(d, *alpha)) {
+			part = take_paths(d, &count);
+			if (part != NULL)
+				state->clip = add_clip(parse, state->clip,
+						part, count);
+			else
+				parse->failed = true;
+			svgtiny_free(d);
+			d = NULL;
+		}
+	}
+	dom_node_unref(server);
+	return d;
+}
+
+/** Read the filters of an element, NULL if it has none. */
+static struct svgtiny_filtering *make_filtering(dom_element *element,
+		const struct svgtiny_state *state,
+		const struct svgtiny_own *own, const float *p, unsigned int n)
+{
+	struct svgtiny_text t = own->value[VALUE_FILTER];
+	float box[4];
+
+	if (t.s == NULL || t.n == 0 || (t.n == 4 && memcmp(t.s, "none", 4) ==
+			0) || state->parse->clipping ||
+			state->parse->measuring || state->parse->servers >= 4)
+		return NULL;
+	element_box(element, state, p, n, false, box);
+	return svgtiny_make_filtering(t, state, box);
+}
+
+/* library internal interface */
+struct svgtiny_diagram *svgtiny_draw_target(dom_element *element,
+		const struct svgtiny_state *state)
+{
+	struct svgtiny_parse *parse = state->parse;
+	struct svgtiny_diagram *outer = parse->diagram, *d = svgtiny_create();
+
+	if (d == NULL)
+		return NULL;
+	parse->diagram = d;
+	parse->servers++;
+	draw_element(element, state, NULL);
+	parse->servers--;
+	parse->diagram = outer;
+	return d;
+}
+
+/**
+ * Start shapes that are drawn as one picture.
+ *
+ * \return place of the group in the list, or svgtiny_NONE
+ */
+static int start_group(struct svgtiny_parse *parse, float opacity,
+		struct svgtiny_diagram *mask, int alpha,
+		struct svgtiny_filtering *filtering,
+		const struct svgtiny_own *own)
+{
+	struct svgtiny_shape *shape;
+
+	if ((mask == NULL && opacity >= 1 && filtering == NULL &&
+			own->blend[0] == '\0' && own->isolated == false) ||
+			parse->clipping ||
+			parse->measuring)
+		return svgtiny_NONE;
+	shape = add_shape(parse);
+	if (shape == NULL) {
+		if (mask != NULL)
+			svgtiny_free(mask);
+		svgtiny_free_filtering(filtering);
+		return svgtiny_NONE;
+	}
+	shape->group_opacity = opacity;
+	shape->mask = mask;
+	shape->mask_alpha = alpha;
+	shape->filtering = filtering;
+	strcpy(shape->blend, own->blend);
+	return parse->diagram->shape_count - 1;
+}
+
+/** End shapes that are drawn as one picture. */
+static void end_group(struct svgtiny_parse *parse, int group)
+{
+	struct svgtiny_diagram *d = parse->diagram;
+	struct svgtiny_shape *shape, *first;
+	unsigned int count;
+	bool fill, stroke;
+
+	if (group == svgtiny_NONE)
+		return;
+	shape = &d->shape[group];
+	count = d->shape_count - group - 1;
+	if (shape->filtering != NULL) {
+		shape->group = count;
+		return;
+	}
+	if (count == 0) {
+		if (shape->mask != NULL)
+			svgtiny_free(shape->mask);
+		d->shape_count--;
+		return;
+	}
+	first = shape + 1;
+	fill = first->fill != svgtiny_TRANSPARENT ||
+			first->fill_paint != svgtiny_NONE;
+	stroke = first->stroke != svgtiny_TRANSPARENT ||
+			first->stroke_paint != svgtiny_NONE;
+	if (count == 1 && shape->mask == NULL && shape->blend[0] == '\0' &&
+			first->path != NULL &&
+			(fill && stroke) == false) {
+		first->fill_opacity *= shape->group_opacity;
+		first->stroke_opacity *= shape->group_opacity;
+		*shape = *first;
+		d->shape_count--;
+		return;
+	}
+	shape->group = count;
+}
+
+/** Add one piece of text to the drawing. */
+static void add_text(const struct svgtiny_state *state, struct run *run,
+		char *text, float x, float y, bool placed)
+{
+	struct svgtiny_shape *shape;
+
+	if (state->invisible || state->parse->clipping ||
+			state->parse->measuring) {
+		free(text);
+		return;
+	}
+	shape = add_shape(state->parse);
+	if (shape == NULL) {
+		free(text);
+		return;
+	}
+	shape->text = text;
+	shape->text_follows = placed == false && run->started;
+	if (shape->text_follows) {
+		x *= scale_of(state->ctm);
+		y *= scale_of(state->ctm);
+	} else {
+		svgtiny_apply(state->ctm, &x, &y);
+	}
+	shape->text_x = x;
+	shape->text_y = y;
+	shape->text_size = state->font_size * scale_of(state->ctm);
+	shape->text_anchor = state->anchor == 'm' ? 1 :
+			state->anchor == 'e' ? 2 : 0;
+	shape->text_bold = state->bold;
+	shape->text_italic = state->italic;
+	shape->text_family = state->family;
+	shape->fill = state->fill.kind == PAINT_COLOUR ? state->fill.colour :
+			state->fill.kind == PAINT_CURRENT ? state->colour :
+			svgtiny_TRANSPARENT;
+	shape->fill_opacity = state->fill_opacity * state->fill.opacity;
+	shape->clip = state->clip;
+	run->started = true;
+}
+
+/** Copy a text with only single spaces, NULL if it is empty. */
+static char *clean_text(dom_string *data, struct run *run)
+{
+	const char *s = dom_string_data(data);
+	size_t n = dom_string_byte_length(data), i, k = 0;
+	char *text;
+
+	if (n > TEXT_MAX)
+		n = TEXT_MAX;
+	text = malloc(n + 2);
+	if (text == NULL)
+		return NULL;
+	for (i = 0; i < n; i++) {
+		if (s[i] == ' ' || (s[i] >= '\t' && s[i] <= '\r')) {
+			run->space = run->started || k > 0;
+			continue;
+		}
+		if (run->space)
+			text[k++] = ' ';
+		run->space = false;
+		text[k++] = s[i];
+	}
+	text[k] = '\0';
+	if (k == 0) {
+		free(text);
+		return NULL;
+	}
+	return text;
+}
+
+/** Draw the text in an element and in the parts of it. */
+static void draw_text(dom_element *element, const struct svgtiny_state *state,
+		const struct svgtiny_own *own, struct run *run)
+{
+	float w = state->viewport_width, h = state->viewport_height;
+	bool placed = own->value[VALUE_X].s != NULL ||
+			own->value[VALUE_Y].s != NULL;
+	float x = svgtiny_length(own->value[VALUE_X], state, w, 0) +
+			svgtiny_length(own->value[VALUE_DX], state, w, 0);
+	float y = svgtiny_length(own->value[VALUE_Y], state, h, 0) +
+			svgtiny_length(own->value[VALUE_DY], state, h, 0);
+	dom_node *child = NULL, *next;
+	struct svgtiny_state in;
+	struct svgtiny_own part;
+	enum svgtiny_element kind;
+	dom_node_type type;
+	dom_string *data;
+	char *text;
+
+	if (state->depth >= DEPTH_MAX)
+		return;
+	dom_node_get_first_child(element, &child);
+	while (child != NULL) {
+		type = DOM_COMMENT_NODE;
+		dom_node_get_node_type(child, &type);
+		if (type == DOM_TEXT_NODE || type == DOM_CDATA_SECTION_NODE) {
+			data = NULL;
+			dom_node_get_node_value(child, &data);
+			if (placed)
+				run->space = false;
+			text = data != NULL ? clean_text(data, run) : NULL;
+			if (text != NULL) {
+				add_text(state, run, text, x, y, placed);
+				placed = false;
+				x = y = 0;
+			}
+			if (data != NULL)
+				dom_string_unref(data);
+		} else if (type == DOM_ELEMENT_NODE) {
+			kind = svgtiny_element_type(child);
+			in = *state;
+			in.depth++;
+			if (kind == ELEMENT_TSPAN || kind == ELEMENT_A) {
+				svgtiny_read_style((dom_element *) child, &in,
+						&part);
+				if (part.hidden == false) {
+					bool own_place = part.value[VALUE_X].s
+						!= NULL || part.value[VALUE_Y].
+						s != NULL;
+
+					if (placed && own_place == false) {
+						part.value[VALUE_X] =
+							own->value[VALUE_X];
+						part.value[VALUE_Y] =
+							own->value[VALUE_Y];
+						placed = false;
+					}
+					draw_text((dom_element *) child, &in,
+							&part, run);
+				}
+				svgtiny_end_style(&part);
+			}
+		}
+		next = NULL;
+		dom_node_get_next_sibling(child, &next);
+		dom_node_unref(child);
+		child = next;
+	}
+}
+
+/** Set up the space inside of an svg or symbol element. */
+static bool enter_viewport(struct svgtiny_state *state,
+		const struct svgtiny_own *own, float w, float h)
+{
+	float fit[6], m[6];
+
+	if (!(w > 0 && h > 0))
+		return false;
+	if (own->overflows == false)
+		clip_rect(state, w, h);
+	svgtiny_fit_box(own, w, h, fit, &state->viewport_width,
+			&state->viewport_height);
+	svgtiny_multiply(state->ctm, fit, m);
+	memcpy(state->ctm, m, sizeof(m));
+	return is_usable(m);
+}
+
+/** Draw what a use element refers to. */
+static void draw_use(dom_element *element, struct svgtiny_state *state,
+		const struct svgtiny_own *own)
+{
+	struct svgtiny_parse *parse = state->parse;
+	const struct svgtiny_active *a;
+	struct svgtiny_active now;
+	char id[ID_SIZE];
+	dom_element *used;
+
+	if (own->value[VALUE_HREF].s == NULL ||
+			svgtiny_get_id(own->value[VALUE_HREF], id) == false)
+		return;
+	used = svgtiny_find(parse, id);
+	if (used == NULL)
+		return;
+	for (a = parse->active; a != NULL && a->element != used; a = a->outer)
+		;
+	if (a == NULL) {
+		now.element = used;
+		now.outer = parse->active;
+		parse->active = &now;
+		translate(state->ctm, svgtiny_length(own->value[VALUE_X],
+				state, state->viewport_width, 0),
+				svgtiny_length(own->value[VALUE_Y], state,
+				state->viewport_height, 0));
+		draw_element(used, state, element);
+		parse->active = now.outer;
+	}
+	dom_node_unref(used);
+}
+
+/** Get the size of an svg or symbol element, from a use element first. */
+static float viewport_size(const struct svgtiny_state *state,
+		const struct svgtiny_own *own, dom_element *user, bool width)
+{
+	enum svgtiny_value value = width ? VALUE_WIDTH : VALUE_HEIGHT;
+	float whole = width ? state->viewport_width : state->viewport_height;
+	float size = svgtiny_length(own->value[value], state, whole, whole);
+	char text[32];
+	struct svgtiny_text t = { text, 0 };
+
+	if (user != NULL && svgtiny_get_attribute(user, width ? "width" :
+			"height", text, sizeof(text))) {
+		t.n = strlen(text);
+		size = svgtiny_length(t, state, whole, size);
+	}
+	return size;
+}
+
+/** Draw the inside of an element that holds others. */
+static void draw_container(dom_element *element, enum svgtiny_element type,
+		struct svgtiny_state *state, const struct svgtiny_own *own,
+		dom_element *user)
+{
+	struct run run = { false, false };
+
+	if (type == ELEMENT_SVG || type == ELEMENT_SYMBOL) {
+		float w = viewport_size(state, own, user, true);
+		float h = viewport_size(state, own, user, false);
+
+		if (type == ELEMENT_SVG)
+			translate(state->ctm, svgtiny_length(
+					own->value[VALUE_X], state,
+					state->viewport_width, 0),
+					svgtiny_length(own->value[VALUE_Y],
+					state, state->viewport_height, 0));
+		if (enter_viewport(state, own, w, h))
+			svgtiny_draw_children(element, state);
+	} else if (type == ELEMENT_USE) {
+		draw_use(element, state, own);
+	} else if (type == ELEMENT_SWITCH) {
+		draw_switch(element, state);
+	} else if (type == ELEMENT_TEXT) {
+		draw_text(element, state, own, &run);
+	} else {
+		svgtiny_draw_children(element, state);
+	}
+}
+
+/**
+ * Draw an element.
+ *
+ * \param element  the element
+ * \param outer    style and place of what it is in
+ * \param user     use element that refers to it, or NULL
+ */
+static void draw_element(dom_element *element,
+		const struct svgtiny_state *outer, dom_element *user)
+{
+	struct svgtiny_parse *parse = outer->parse;
+	enum svgtiny_element type;
+	struct svgtiny_diagram *mask;
+	struct svgtiny_state state;
+	struct svgtiny_own own;
+	bool leaf = false;
+	unsigned int n = 0;
+	float *p = NULL;
+	int group, alpha = 0;
+
+	if (outer->depth >= DEPTH_MAX || parse->failed ||
+			parse->elements >= ELEMENTS_MAX)
+		return;
+	parse->elements++;
+	type = svgtiny_element_type((dom_node *) element);
+	switch (type) {
+	case ELEMENT_CIRCLE:
+	case ELEMENT_ELLIPSE:
+	case ELEMENT_LINE:
+	case ELEMENT_PATH:
+	case ELEMENT_POLYGON:
+	case ELEMENT_POLYLINE:
+	case ELEMENT_RECT:
+		leaf = true;
+		break;
+	case ELEMENT_A:
+	case ELEMENT_G:
+	case ELEMENT_SVG:
+	case ELEMENT_SWITCH:
+	case ELEMENT_TEXT:
+	case ELEMENT_USE:
+		break;
+	case ELEMENT_SYMBOL:
+		if (user != NULL)
+			break;
+		return;
+	default:
+		return;
+	}
+	state = *outer;
+	state.depth++;
+	svgtiny_read_style(element, &state, &own);
+	if (leaf && own.hidden == false)
+		p = make_path(type, &state, &own, &n);
+	if (own.hidden || (leaf && (p == NULL || n == 0)) ||
+			(own.opacity <= 0 && parse->measuring == false &&
+			parse->clipping == false)) {
+		free(p);
+		svgtiny_end_style(&own);
+		return;
+	}
+	apply_transform(element, &state, &own, p, n);
+	apply_clip(element, &state, own.clip, p, n);
+	apply_shape(element, &state, &own, p, n);
+	mask = make_mask(element, &state, &own, p, n, &alpha);
+	group = start_group(parse, own.opacity, mask, alpha,
+			make_filtering(element, &state, &own, p, n), &own);
+	if (leaf)
+		draw_path(&state, p, n, own.fixed_stroke);
+	else if (is_usable(state.ctm))
+		draw_container(element, type, &state, &own, user);
+	end_group(parse, group);
+	svgtiny_end_style(&own);
+}
+
+/**
+ * Find the size of the root element and place the drawing in the viewport.
+ *
+ * \param part  the root is a part of a page: without a view box its content
+ *              keeps its size
+ * \return whether anything can be seen
+ */
+static bool fit_root(struct svgtiny_state *state, const struct svgtiny_own *own,
+		int viewport_width, int viewport_height, bool part)
+{
+	const struct svgtiny_text *t = own->value;
+	struct svgtiny_diagram *d = state->parse->diagram;
+	float box[4], width = -1, height = -1, w, h, m[6];
+	bool boxed = svgtiny_numbers(t[VALUE_VIEW_BOX], box, 4) == 4;
+
+	if (t[VALUE_WIDTH].s != NULL && memchr(t[VALUE_WIDTH].s, '%',
+			t[VALUE_WIDTH].n) == NULL)
+		width = svgtiny_length(t[VALUE_WIDTH], state, 0, -1);
+	if (t[VALUE_HEIGHT].s != NULL && memchr(t[VALUE_HEIGHT].s, '%',
+			t[VALUE_HEIGHT].n) == NULL)
+		height = svgtiny_length(t[VALUE_HEIGHT], state, 0, -1);
+	d->own_width = fminf(width, 1e6f);
+	d->own_height = fminf(height, 1e6f);
+	w = width >= 0 ? d->own_width : svgtiny_length(t[VALUE_WIDTH], state,
+			viewport_width, viewport_width);
+	h = height >= 0 ? d->own_height : svgtiny_length(t[VALUE_HEIGHT],
+			state, viewport_height, viewport_height);
+	d->width = fmaxf(0, fminf(w, 1e6f));
+	d->height = fmaxf(0, fminf(h, 1e6f));
+	if (boxed && !(box[2] > 0 && box[3] > 0)) {
+		d->ratio = -1;
+		return false;
+	}
+	if (d->own_width > 0 && d->own_height > 0)
+		d->ratio = d->own_width / d->own_height;
+	else if (boxed)
+		d->ratio = box[2] / box[3];
+	w = d->width;
+	h = d->height;
+	if (d->fit != 0 && viewport_width > 0 && viewport_height > 0) {
+		d->width = w = viewport_width;
+		d->height = h = viewport_height;
+		if (part == false && boxed == false && d->own_width > 0 &&
+				d->own_height > 0) {
+			state->ctm[0] = w / d->own_width;
+			state->ctm[3] = h / d->own_height;
+			w = d->own_width;
+			h = d->own_height;
+		}
+	}
+	svgtiny_fit_box(own, w, h, m, &state->viewport_width,
+			&state->viewport_height);
+	if (boxed)
+		memcpy(state->ctm, m, sizeof(m));
+	return is_usable(state->ctm);
+}
+
+/** Ignore a message of the parser. */
+static void ignore_msg(uint32_t severity, void *ctx, const char *msg, ...)
+{
+	UNUSED(severity);
+	UNUSED(ctx);
+	UNUSED(msg);
+}
+
+/* library internal interface */
+svgtiny_code svgtiny_read_document(const char *buffer, size_t size,
+		dom_document **document)
+{
+	dom_xml_parser *parser;
+	bool ok;
+
+	parser = dom_xml_parser_create(NULL, NULL, ignore_msg, NULL, document);
+	if (parser == NULL)
+		return svgtiny_LIBDOM_ERROR;
+	ok = dom_xml_parser_parse_chunk(parser, (uint8_t *) buffer, size) ==
+			DOM_XML_OK && dom_xml_parser_completed(parser) ==
+			DOM_XML_OK;
+	if (ok == false)
+		dom_node_unref(*document);
+	dom_xml_parser_destroy(parser);
+	return ok ? svgtiny_OK : svgtiny_LIBDOM_ERROR;
+}
+
+/** Fill the whole drawing with the background colour of the root element. */
+static void draw_background(const struct svgtiny_state *state,
+		const struct svgtiny_own *own)
+{
+	const struct svgtiny_diagram *d = state->parse->diagram;
+	struct svgtiny_state plain;
+	float *p;
+
+	svgtiny_start_state(&plain, state->parse);
+	plain.colour = state->colour;
+	plain.fill = own->background;
+	p = rect_path(0, 0, d->width, d->height);
+	if (p == NULL)
+		state->parse->failed = true;
+	else
+		draw_path(&plain, p, RECT_LENGTH, false);
+}
+
+/** Draw the root element. */
+static void draw_root(dom_element *svg, struct svgtiny_parse *parse, int width,
+		int height)
+{
+	struct svgtiny_state state;
+	struct svgtiny_own own;
+	char text[4];
+	bool part, seen;
+	int group;
+
+	part = svgtiny_get_attribute(svg, "ns-inline", text, sizeof(text));
+	svgtiny_start_state(&state, parse);
+	state.viewport_width = width;
+	state.viewport_height = height;
+	svgtiny_read_style(svg, &state, &own);
+	seen = fit_root(&state, &own, width, height, part);
+	if (part == false && own.background.kind != PAINT_NONE)
+		draw_background(&state, &own);
+	if (seen) {
+		apply_transform(svg, &state, &own, NULL, 0);
+		group = start_group(parse, own.opacity, NULL, 0,
+				part ? NULL : make_filtering(svg, &state, &own,
+				NULL, 0), &own);
+		svgtiny_draw_children(svg, &state);
+		end_group(parse, group);
+	}
+	svgtiny_end_style(&own);
+}
 
 /**
  * Create a new svgtiny_diagram structure.
  */
 struct svgtiny_diagram *svgtiny_create(void)
 {
-	struct svgtiny_diagram *diagram;
-
-	diagram = calloc(1, sizeof(*diagram));
-
-	return diagram;
+	return calloc(1, sizeof(struct svgtiny_diagram));
 }
-
 
 /**
  * Parse a block of memory into a svgtiny_diagram.
  */
 svgtiny_code svgtiny_parse(struct svgtiny_diagram *diagram,
-			   const char *buffer, size_t size, const char *url,
-			   int viewport_width, int viewport_height)
+		const char *buffer, size_t size, const char *url,
+		int viewport_width, int viewport_height)
 {
-	dom_document *document;
-	dom_element *svg;
-	struct svgtiny_parse_state state;
+	struct svgtiny_parse parse;
+	dom_element *svg = NULL;
 	svgtiny_code code;
 
 	assert(diagram);
 	assert(buffer);
-	assert(url);
-
 	UNUSED(url);
 
-	code = svg_document_from_buffer((uint8_t *)buffer, size, &document);
-	if (code == svgtiny_OK) {
-		code = get_svg_element(document, &svg);
-		if (code == svgtiny_OK) {
-			code = initialise_parse_state(&state,
-						      diagram,
-						      document,
-						      svg,
-						      viewport_width,
-						      viewport_height);
-			if (code == svgtiny_OK) {
-				code = svgtiny_parse_svg(svg, state);
-			}
-
-			finalise_parse_state(&state);
-
-			dom_node_unref(svg);
-		}
-		dom_node_unref(document);
+	memset(&parse, 0, sizeof(parse));
+	parse.diagram = diagram;
+	code = svgtiny_read_document(buffer, size, &parse.document);
+	if (code != svgtiny_OK)
+		return code;
+	if (dom_document_get_document_element(parse.document, &svg) !=
+			DOM_NO_ERR || svg == NULL) {
+		code = svgtiny_SVG_ERROR;
+	} else if (svgtiny_element_type((dom_node *) svg) != ELEMENT_SVG) {
+		code = svgtiny_NOT_SVG;
+	} else {
+		svgtiny_read_sheets(&parse, (dom_node *) svg);
+		draw_root(svg, &parse, viewport_width, viewport_height);
+		svgtiny_free_sheets(&parse);
+		if (parse.failed)
+			code = svgtiny_OUT_OF_MEMORY;
 	}
-
+	if (svg != NULL)
+		dom_node_unref(svg);
+	dom_node_unref(parse.document);
 	return code;
 }
-
 
 /**
  * Free all memory used by a diagram.
  */
 void svgtiny_free(struct svgtiny_diagram *svg)
 {
-	unsigned int i;
-	assert(svg);
+	unsigned int i, k;
 
-	for (i = 0; i != svg->shape_count; i++) {
+	assert(svg);
+	for (i = 0; i < svg->shape_count; i++) {
 		free(svg->shape[i].path);
 		free(svg->shape[i].text);
+		free(svg->shape[i].dash);
+		if (svg->shape[i].mask != NULL)
+			svgtiny_free(svg->shape[i].mask);
+		svgtiny_free_filtering(svg->shape[i].filtering);
 	}
-
+	for (i = 0; i < svg->paint_count; i++) {
+		free(svg->paint[i].stop);
+		free(svg->paint[i].pixels);
+		if (svg->paint[i].tile != NULL)
+			svgtiny_free(svg->paint[i].tile);
+	}
+	for (i = 0; i < svg->clip_count; i++) {
+		for (k = 0; k < svg->clip[i].part_count; k++)
+			free(svg->clip[i].part[k].path);
+		free(svg->clip[i].part);
+	}
 	free(svg->shape);
-
+	free(svg->paint);
+	free(svg->clip);
 	free(svg);
 }

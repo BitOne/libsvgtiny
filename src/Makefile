@@ -1,5 +1,5 @@
 # Sources
-DIR_SOURCES := svgtiny.c svgtiny_gradient.c svgtiny_list.c svgtiny_parse.c svgtiny_path.c
+DIR_SOURCES := svgtiny.c svgtiny_filter.c svgtiny_paint.c svgtiny_parse.c svgtiny_path.c svgtiny_shape.c svgtiny_style.c
 
 SOURCES := $(SOURCES)
 
