@@ -390,14 +390,14 @@ generate_path_bcurveto(struct internal_path_state *state, int relative)
 			return res;
 		}
 
-		state->quad_x = state->cmd.p[cmdpc + 0] /* x1 */;
-		state->quad_y = state->cmd.p[cmdpc + 1] /* y1 */;
 		if (relative != 0) {
 			state->cmd.p[cmdpc + 0] += state->prev_x; /* x1 */
 			state->cmd.p[cmdpc + 1] += state->prev_y; /* y1 */
 			state->cmd.p[cmdpc + 2] += state->prev_x; /* x */
 			state->cmd.p[cmdpc + 3] += state->prev_y; /* y */
 		}
+		state->quad_x = state->cmd.p[cmdpc + 0] /* x1 */;
+		state->quad_y = state->cmd.p[cmdpc + 1] /* y1 */;
 
 		state->path.p[state->path.used++] = svgtiny_PATH_BEZIER;
 		state->path.p[state->path.used++] =
@@ -453,8 +453,6 @@ generate_path_sbcurveto(struct internal_path_state *state, int relative)
 		state->quad_y = y1;
 
 		if (relative != 0) {
-			x1 += state->prev_x;
-			y1 += state->prev_y;
 			state->cmd.p[cmdpc + 0] += state->prev_x; /* x */
 			state->cmd.p[cmdpc + 1] += state->prev_y; /* y */
 		}
